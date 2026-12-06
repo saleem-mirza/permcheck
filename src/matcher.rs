@@ -242,7 +242,7 @@ impl Matcher {
             Matcher::Bare => Ok(true),
             Matcher::Bash(BashMatcher::Prefix(prefix)) => Ok(prefix_covers(prefix, candidate)),
             Matcher::Bash(BashMatcher::Glob(glob)) => {
-                Ok(tokens_match(candidate.as_bytes(), &glob.toks, b' '))
+                Ok(nfa_match(candidate.as_bytes(), &glob.toks, b' '))
             }
             Matcher::Path(path) => Ok(path.matches(candidate)),
             Matcher::Generic(generic) => Ok(generic.matches(candidate)),
@@ -369,16 +369,18 @@ fn bash_glob_tokens(spec: &str) -> Vec<PToken> {
     t
 }
 
-/// Anchored full-command match over Bash glob tokens with `sep` as separator.
-/// Mirrors [`glob_star_match`] for spanning `DStar`, adding the single-token `Star`
-/// that stops at `sep`. Plain backtracking over short trusted patterns (§9.2).
-fn tokens_match(text: &[u8], toks: &[PToken], sep: u8) -> bool {
-    nfa_match(text, toks, sep)
+/// Does `ch` end a single-token wildcard (`*`, `?`) whose separator is `sep`? A
+/// path segment ends only at `/`. A Bash word ends at a space or a tab: the raw
+/// unit is a match candidate too, and a slot that crossed a tab would match
+/// `aws s3<TAB>rm describe-x` against `aws * describe-*` (§6.5). The matcher and
+/// the containment proof both read this, so they cannot drift apart.
+fn ends_token(ch: u8, sep: u8) -> bool {
+    ch == sep || (sep == b' ' && ch == b'\t')
 }
 
-/// Stackless glob evaluation by NFA state propagation. Each `(text, token)`
-/// state is visited at most once per input byte, eliminating the recursive
-/// backtracking blow-up formerly reachable through interacting wildcards.
+/// Anchored full-command match over Bash glob tokens, by NFA state propagation.
+/// Each `(text, token)` state is visited at most once per input byte, so there
+/// is no recursive backtracking blow-up through interacting wildcards.
 fn nfa_match(text: &[u8], toks: &[PToken], sep: u8) -> bool {
     if let Some(matches) = literal_tokens_match(toks, text) {
         return matches;
@@ -406,8 +408,8 @@ fn nfa_match_vec(text: &[u8], toks: &[PToken], sep: u8) -> bool {
             }
             match tok {
                 PToken::Lit(expected) if expected == ch => next[i + 1] = true,
-                PToken::Ques if ch != sep => next[i + 1] = true,
-                PToken::Star if ch != sep => next[i] = true,
+                PToken::Ques if !ends_token(ch, sep) => next[i + 1] = true,
+                PToken::Star if !ends_token(ch, sep) => next[i] = true,
                 PToken::DStar => next[i] = true,
                 PToken::Lit(_) | PToken::Ques | PToken::Star => {}
             }
@@ -444,8 +446,8 @@ fn nfa_match_bits(text: &[u8], toks: &[PToken], sep: u8) -> bool {
             let Some(tok) = toks.get(i) else { continue };
             match *tok {
                 PToken::Lit(expected) if expected == ch => next |= 1u128 << (i + 1),
-                PToken::Ques if ch != sep => next |= 1u128 << (i + 1),
-                PToken::Star if ch != sep => next |= 1u128 << i,
+                PToken::Ques if !ends_token(ch, sep) => next |= 1u128 << (i + 1),
+                PToken::Star if !ends_token(ch, sep) => next |= 1u128 << i,
                 PToken::DStar => next |= 1u128 << i,
                 PToken::Lit(_) | PToken::Ques | PToken::Star => {}
             }
@@ -881,10 +883,15 @@ fn tokens_subset(a: &[PToken], d: &[PToken], sep: u8) -> bool {
     // Representative characters an `a`-wildcard adversary may pick. The separator
     // (`/` for paths, space for Bash) is kept separate because `?`/`*` reject it
     // while `**` accepts it.
-    let mut reps_nonsep: Vec<u8> = lits.iter().copied().filter(|&b| b != sep).collect();
+    let mut reps_nonsep: Vec<u8> = lits
+        .iter()
+        .copied()
+        .filter(|&b| !ends_token(b, sep))
+        .collect();
     reps_nonsep.push(fresh);
     let mut reps_all = reps_nonsep.clone();
-    reps_all.push(sep);
+    // Every token-ending byte is its own class: `?`/`*` reject it, `**` accepts it.
+    reps_all.extend([sep, b'\t'].into_iter().filter(|&b| ends_token(b, sep)));
 
     let start = closure_d(d, 1u128);
     let mut ctx = InclCtx {
@@ -1025,11 +1032,11 @@ fn d_literals(d: &[PToken]) -> Vec<u8> {
     v
 }
 
-/// A byte that is neither the separator nor any of `d`'s literals: one
+/// A byte that neither ends a token nor is any of `d`'s literals: one
 /// representative for "every other character". `None` when none is left, and
 /// [`tokens_subset`] then fails closed rather than shrink the adversary's alphabet.
 fn fresh_byte(lits: &[u8], sep: u8) -> Option<u8> {
-    (0u8..=255).find(|b| *b != sep && !lits.contains(b))
+    (0u8..=255).find(|&b| !ends_token(b, sep) && !lits.contains(&b))
 }
 
 /// Epsilon-closure of a `d` state: nullable tokens (`*`, `**`) let a live position
@@ -1051,9 +1058,9 @@ fn closure_d(d: &[PToken], mut bits: u128) -> u128 {
 
 /// Transition of a (closed) `d` state on one concrete character. `sep_byte` is the
 /// token separator (`/` for paths, space for Bash): a non-spanning `*` stays live
-/// on any character except it.
+/// on any character that does not end a token (see [`ends_token`]).
 fn step_d(d: &[PToken], bits: u128, ch: u8, sep_byte: u8) -> u128 {
-    let sep = ch == sep_byte;
+    let sep = ends_token(ch, sep_byte);
     let mut nb = 0u128;
     for (j, tok) in d.iter().enumerate() {
         if bits & (1u128 << j) == 0 {
@@ -1292,6 +1299,19 @@ mod subset_tests {
         assert!(matcher_subset(&a, &d));
         // The prefix is not a subset of the narrower glob.
         assert!(!matcher_subset(&d, &a));
+    }
+
+    #[test]
+    fn containment_agrees_with_the_matcher_on_tabs() {
+        // The proof must model the slot exactly as the matcher runs it. If it let
+        // a deny's slot cross a tab, an allow naming a tab spelling would be
+        // "proven" inside that deny and could carve it out.
+        let narrow = m(Family::Bash, "aws s3\trm describe-x");
+        let slot = m(Family::Bash, "aws * describe-*");
+        assert!(!slot.matches("aws s3\trm describe-x"));
+        assert!(!matcher_subset(&narrow, &slot));
+        // A narrow `*` that cannot cross a tab still sits inside a `**`.
+        assert!(matcher_subset(&slot, &m(Family::Bash, "aws *")));
     }
 
     #[test]

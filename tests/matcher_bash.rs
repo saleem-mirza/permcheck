@@ -39,6 +39,15 @@ fn interior_space_fenced_star_is_a_single_token() {
 }
 
 #[test]
+fn tab_does_not_widen_the_argument_slot() {
+    // A tab separates words exactly as a space does, so the slot still holds one
+    // token. Before the fix the raw unit matched with `s3<TAB>rm` in the slot.
+    let (matcher, _) = m("aws * describe-*");
+    assert!(!matcher.matches("aws s3\trm describe-x"));
+    assert!(!matcher.matches("aws s3 \t rm describe-x"));
+}
+
+#[test]
 fn word_attached_and_trailing_stars_still_span() {
     // A `*` attached to a word (`describe-*`) spans the rest of that argument.
     let (matcher, _) = m("aws * describe-*");

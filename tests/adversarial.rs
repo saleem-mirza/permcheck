@@ -753,3 +753,19 @@ fn windows_drive_relative_bash_operand_uses_the_cwd() {
     assert_eq!(at(r"C:\work"), Tier::Deny);
     assert_eq!(at(r"D:\work"), Tier::Allow);
 }
+
+#[test]
+fn tab_in_the_argument_slot_does_not_reach_the_allow() {
+    // `aws s3<TAB>rm describe-x` runs `aws s3 rm describe-x`, which the slot allow
+    // must not cover: it falls back to `ask`, the same as the space spelling.
+    let rs = load_rules_str(
+        r#"{"permissions":{"allow":["Bash(aws * describe-*)"],"defaultMode":"ask"}}"#,
+    )
+    .expect("crafted rules load");
+    let decide = |cmd: &str| evaluate(&rs, "Bash", &json!({ "command": cmd }), None).tier;
+    assert_eq!(decide("aws ec2 describe-instances"), Tier::Allow);
+    assert_eq!(decide("aws s3 rm describe-x"), Tier::Ask);
+    assert_eq!(decide("aws s3\trm describe-x"), Tier::Ask);
+    // A tab between words is still allowed: the collapsed form has spaces.
+    assert_eq!(decide("aws\tec2\tdescribe-instances"), Tier::Allow);
+}
