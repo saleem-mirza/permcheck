@@ -173,9 +173,12 @@ unrelated settings or other hooks.
   re-point refusal above also covers a hand-wired hook. Writes to `settings.json`
   are atomic: a per-process temp file, flushed with `sync_all`, then `rename` over
   the target. A symlinked `settings.json` is written through to the file it
-  points at, which keeps its permissions; a symlink whose target is missing is
-  refused rather than replaced. A missing/empty file starts from `{}`, and a
-  present-but-non-object file is refused rather than clobbered.
+  points at, followed link by link rather than canonicalized, and the error for
+  a failed write names that file. The replacement keeps the target's permission
+  bits but not its owner, group, or ACLs, so `sudo permcheck --install` on a
+  user's file leaves it owned by root. A symlink whose target is missing is
+  refused before any rules file is written. A missing/empty file starts from
+  `{}`, and a present-but-non-object file is refused rather than clobbered.
 
   Writes to a **rules** file never replace, because every one of them is a
   create-if-absent path (`--init-rules`, `--install` seeding, `--install --rules`

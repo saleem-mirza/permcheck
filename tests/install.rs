@@ -666,11 +666,46 @@ fn install_refuses_a_dangling_settings_symlink() {
         .args(["--install", "--rules"])
         .arg(&rules)
         .assert()
-        .code(3);
+        .code(3)
+        .stderr(predicates::str::contains("does not exist"));
     assert!(
         fs::symlink_metadata(&link)
             .unwrap()
             .file_type()
             .is_symlink()
     );
+    // Refused before the rules step, so no orphaned policy file is left behind.
+    assert!(!home.join(".claude").join("permcheck.json").exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn a_failed_write_past_a_symlink_names_the_target() {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+
+    // A home-manager setup links settings.json into a read-only store. The write
+    // fails there, so the error must name the store file, not just the link.
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path();
+    let rules = rules_file(home);
+    let store = home.join("store");
+    fs::create_dir_all(&store).unwrap();
+    let real = store.join("settings.json");
+    fs::write(&real, "{}").unwrap();
+    fs::set_permissions(&store, fs::Permissions::from_mode(0o555)).unwrap();
+    fs::create_dir_all(home.join(".claude")).unwrap();
+    symlink(&real, home.join(".claude").join("settings.json")).unwrap();
+
+    let assert = cmd(home, home)
+        .args(["--install", "--rules"])
+        .arg(&rules)
+        .assert();
+    fs::set_permissions(&store, fs::Permissions::from_mode(0o755)).unwrap();
+    // Root ignores the directory mode, so there is no failure to inspect.
+    if fs::read_to_string(&real).unwrap() != "{}" {
+        return;
+    }
+    assert
+        .code(3)
+        .stderr(predicates::str::contains(real.display().to_string()));
 }

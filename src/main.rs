@@ -157,35 +157,86 @@ fn unsupported_hook_path_char(path: &str) -> Option<char> {
     })
 }
 
+/// Most symlink hops [`resolve_symlinks`] follows, matching Linux's `MAXSYMLINKS`.
+const MAX_SYMLINK_HOPS: usize = 40;
+
+/// Follow `path` through any symlinks to the file they name, one `read_link` at a
+/// time. A path that is not a symlink comes back unchanged and is never resolved,
+/// so `canonicalize` (which fails on some Windows RAM disks, VM shares, and
+/// network drives, and returns `\\?\` paths) is not needed. A missing `path`
+/// comes back as is; a symlink chain ending at nothing is an error.
+fn resolve_symlinks(path: &Path) -> std::io::Result<PathBuf> {
+    let mut current = path.to_path_buf();
+    for _ in 0..MAX_SYMLINK_HOPS {
+        match std::fs::symlink_metadata(&current) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                let next = std::fs::read_link(&current)?;
+                // `join` keeps an absolute target as is and anchors a relative
+                // one at the link's own directory, as the OS does.
+                current = match current.parent() {
+                    Some(dir) => dir.join(next),
+                    None => next,
+                };
+            }
+            Ok(_) => return Ok(current),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound && current == path => {
+                return Ok(current);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return Err(std::io::Error::new(
+                    e.kind(),
+                    format!(
+                        "it is a symlink to {}, which does not exist",
+                        current.display()
+                    ),
+                ));
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    Err(std::io::Error::other("too many levels of symbolic links"))
+}
+
+/// Remove a scratch file after a failed write. On Windows the temp file carries
+/// the target's read-only attribute, and `DeleteFile` refuses a read-only file,
+/// so the attribute is cleared first or the temp file is left behind.
+fn remove_temp(tmp: &Path) {
+    #[cfg(windows)]
+    if let Ok(meta) = std::fs::metadata(tmp) {
+        let mut permissions = meta.permissions();
+        if permissions.readonly() {
+            // On Windows this clears one attribute; the lint's concern, a
+            // world-writable mode, is a Unix one and this block never runs there.
+            #[allow(clippy::permissions_set_readonly_false)]
+            permissions.set_readonly(false);
+            let _ = std::fs::set_permissions(tmp, permissions);
+        }
+    }
+    let _ = std::fs::remove_file(tmp);
+}
+
 /// Write `bytes` to `path` atomically: temp file, `sync_all`, then `rename`
 /// (atomic-replace on Unix and Windows). The flush matters because `rename`
 /// orders the directory entry, not the contents. Cleans up the temp on failure.
 ///
 /// A symlinked `path` is written through to its target, and the target keeps its
-/// permissions. Renaming over the link itself would detach a dotfiles-managed
-/// settings file and re-create it with umask permissions (a 0600 file became
-/// 0644). A dangling link is an error rather than something to replace.
+/// permission bits (not its owner, group, or ACLs, since the file is replaced).
+/// Renaming over the link itself would detach a dotfiles-managed settings file
+/// and re-create it with umask permissions. An error past the link names the
+/// target, since that is where the write failed (a read-only `/nix/store`).
 fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     use std::io::Write as _;
 
-    let target = match std::fs::canonicalize(path) {
-        Ok(real) => real,
-        Err(e)
-            if e.kind() == std::io::ErrorKind::NotFound
-                && std::fs::symlink_metadata(path).is_err() =>
-        {
-            path.to_path_buf()
+    let target = resolve_symlinks(path)?;
+    let at_target = |e: std::io::Error| {
+        if target == path {
+            e
+        } else {
+            std::io::Error::new(e.kind(), format!("{}: {e}", target.display()))
         }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            return Err(std::io::Error::new(
-                e.kind(),
-                "it is a symlink whose target does not exist",
-            ));
-        }
-        Err(e) => return Err(e),
     };
     if let Some(parent) = target.parent() {
-        std::fs::create_dir_all(parent)?;
+        std::fs::create_dir_all(parent).map_err(at_target)?;
     }
     let permissions = std::fs::metadata(&target).ok().map(|m| m.permissions());
     let tmp = temp_path(&target);
@@ -199,12 +250,12 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
         file.sync_all()
     };
     if let Err(e) = write() {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(e);
+        remove_temp(&tmp);
+        return Err(at_target(e));
     }
     if let Err(e) = std::fs::rename(&tmp, &target) {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(e);
+        remove_temp(&tmp);
+        return Err(at_target(e));
     }
     Ok(())
 }
@@ -529,7 +580,14 @@ fn run_uninstall(args: &[String]) {
 fn read_settings(path: &Path) -> Result<serde_json::Value, String> {
     let text = match std::fs::read_to_string(path) {
         Ok(t) => t,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(serde_json::json!({})),
+        // A dangling symlink also reads as NotFound. Refuse it here, before the
+        // install lands a rules file that no hook would ever reference.
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            if let Err(e) = resolve_symlinks(path) {
+                return Err(format!("cannot use {}: {e}", path.display()));
+            }
+            return Ok(serde_json::json!({}));
+        }
         Err(e) => return Err(format!("cannot read {}: {e}", path.display())),
     };
     if text.trim().is_empty() {
@@ -794,7 +852,62 @@ fn print_lint_warnings(rs: &permcheck::RuleSet) {
 
 #[cfg(test)]
 mod tests {
-    use super::unsupported_hook_path_char;
+    use super::{remove_temp, resolve_symlinks, unsupported_hook_path_char};
+    use std::path::Path;
+
+    #[test]
+    fn a_path_that_is_not_a_symlink_is_never_resolved() {
+        // `canonicalize` would make these absolute (and `\\?\` on Windows), and
+        // fails outright on some Windows filesystems. Plain paths stay as given.
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("settings.json");
+        std::fs::write(&file, "{}").unwrap();
+        assert_eq!(resolve_symlinks(&file).unwrap(), file);
+        let missing = Path::new("./.claude/no-such-settings.json");
+        assert_eq!(resolve_symlinks(missing).unwrap(), missing);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlink_chains_resolve_and_dead_ends_are_errors() {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::create_dir(root.join("real")).unwrap();
+        std::fs::write(root.join("real/settings.json"), "{}").unwrap();
+        // Relative hops anchor at each link's own directory.
+        symlink("real/settings.json", root.join("hop")).unwrap();
+        symlink("hop", root.join("settings.json")).unwrap();
+        let resolved = resolve_symlinks(&root.join("settings.json")).unwrap();
+        assert_eq!(
+            std::fs::canonicalize(resolved).unwrap(),
+            std::fs::canonicalize(root.join("real/settings.json")).unwrap()
+        );
+
+        symlink("gone/settings.json", root.join("dangling")).unwrap();
+        let err = resolve_symlinks(&root.join("dangling")).unwrap_err();
+        assert!(err.to_string().contains("does not exist"), "{err}");
+
+        symlink("loop_b", root.join("loop_a")).unwrap();
+        symlink("loop_a", root.join("loop_b")).unwrap();
+        let err = resolve_symlinks(&root.join("loop_a")).unwrap_err();
+        assert!(err.to_string().contains("too many levels"), "{err}");
+    }
+
+    #[test]
+    fn a_read_only_temp_file_is_still_removed() {
+        // On Windows a read-only file cannot be deleted until the attribute is
+        // cleared; CI runs this there. On Unix the mode never blocks the unlink.
+        let dir = tempfile::tempdir().unwrap();
+        let tmp = dir.path().join("settings.json.permcheck-tmp.1");
+        std::fs::write(&tmp, "{}").unwrap();
+        let mut permissions = std::fs::metadata(&tmp).unwrap().permissions();
+        permissions.set_readonly(true);
+        std::fs::set_permissions(&tmp, permissions).unwrap();
+        remove_temp(&tmp);
+        assert!(!tmp.exists());
+    }
 
     #[test]
     fn hook_path_rejects_shell_active_characters() {
