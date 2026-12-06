@@ -376,7 +376,6 @@ dependencies = [
  "assert_cmd",
  "criterion",
  "predicates",
- "serde",
  "serde_json",
  "tempfile",
 ]
