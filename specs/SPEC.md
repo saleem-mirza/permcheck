@@ -172,8 +172,10 @@ unrelated settings or other hooks.
   around it). The baked `--rules` path is recognized quoted or bare, so the
   re-point refusal above also covers a hand-wired hook. Writes to `settings.json`
   are atomic: a per-process temp file, flushed with `sync_all`, then `rename` over
-  the target. A missing/empty file starts from `{}`, and a present-but-non-object
-  file is refused rather than clobbered.
+  the target. A symlinked `settings.json` is written through to the file it
+  points at, which keeps its permissions; a symlink whose target is missing is
+  refused rather than replaced. A missing/empty file starts from `{}`, and a
+  present-but-non-object file is refused rather than clobbered.
 
   Writes to a **rules** file never replace, because every one of them is a
   create-if-absent path (`--init-rules`, `--install` seeding, `--install --rules`

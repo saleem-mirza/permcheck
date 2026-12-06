@@ -160,16 +160,41 @@ fn unsupported_hook_path_char(path: &str) -> Option<char> {
 /// Write `bytes` to `path` atomically: temp file, `sync_all`, then `rename`
 /// (atomic-replace on Unix and Windows). The flush matters because `rename`
 /// orders the directory entry, not the contents. Cleans up the temp on failure.
+///
+/// A symlinked `path` is written through to its target, and the target keeps its
+/// permissions. Renaming over the link itself would detach a dotfiles-managed
+/// settings file and re-create it with umask permissions (a 0600 file became
+/// 0644). A dangling link is an error rather than something to replace.
 fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     use std::io::Write as _;
 
-    if let Some(parent) = path.parent() {
+    let target = match std::fs::canonicalize(path) {
+        Ok(real) => real,
+        Err(e)
+            if e.kind() == std::io::ErrorKind::NotFound
+                && std::fs::symlink_metadata(path).is_err() =>
+        {
+            path.to_path_buf()
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Err(std::io::Error::new(
+                e.kind(),
+                "it is a symlink whose target does not exist",
+            ));
+        }
+        Err(e) => return Err(e),
+    };
+    if let Some(parent) = target.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    let tmp = temp_path(path);
+    let permissions = std::fs::metadata(&target).ok().map(|m| m.permissions());
+    let tmp = temp_path(&target);
 
     let write = || -> std::io::Result<()> {
         let mut file = std::fs::File::create(&tmp)?;
+        if let Some(permissions) = permissions {
+            file.set_permissions(permissions)?;
+        }
         file.write_all(bytes)?;
         file.sync_all()
     };
@@ -177,7 +202,7 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
         let _ = std::fs::remove_file(&tmp);
         return Err(e);
     }
-    if let Err(e) = std::fs::rename(&tmp, path) {
+    if let Err(e) = std::fs::rename(&tmp, &target) {
         let _ = std::fs::remove_file(&tmp);
         return Err(e);
     }

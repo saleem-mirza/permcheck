@@ -587,3 +587,90 @@ fn concurrent_install_seeds_the_rules_file_once() {
     let text = fs::read_to_string(&seeded).unwrap();
     permcheck::RuleSet::load_str(&text).unwrap();
 }
+
+#[cfg(unix)]
+#[test]
+fn install_and_uninstall_write_through_a_symlinked_settings_file() {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+
+    // A dotfiles setup: `~/.claude/settings.json` links into another directory.
+    // Renaming over the link used to replace it with a detached 0644 copy, so
+    // the real file never received the hook.
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path();
+    let rules = rules_file(home);
+    let dotfiles = home.join("dotfiles");
+    fs::create_dir_all(&dotfiles).unwrap();
+    let real = dotfiles.join("settings.json");
+    fs::write(&real, r#"{"model":"opus"}"#).unwrap();
+    fs::set_permissions(&real, fs::Permissions::from_mode(0o600)).unwrap();
+    fs::create_dir_all(home.join(".claude")).unwrap();
+    let link = home.join(".claude").join("settings.json");
+    symlink("../dotfiles/settings.json", &link).unwrap();
+
+    cmd(home, home)
+        .args(["--install", "--rules"])
+        .arg(&rules)
+        .assert()
+        .code(0);
+
+    assert!(
+        fs::symlink_metadata(&link)
+            .unwrap()
+            .file_type()
+            .is_symlink()
+    );
+    let v = read_json(&real);
+    assert!(has_permcheck_hook(&v));
+    assert_eq!(v["model"], "opus");
+    let mode = fs::metadata(&real).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode, 0o600);
+    // No temp file is left beside either the link or the target.
+    for dir in [home.join(".claude"), dotfiles.clone()] {
+        for entry in fs::read_dir(dir).unwrap() {
+            let name = entry.unwrap().file_name();
+            assert!(
+                !name.to_string_lossy().contains("permcheck-tmp"),
+                "{name:?}"
+            );
+        }
+    }
+
+    cmd(home, home).arg("--uninstall").assert().code(0);
+    assert!(
+        fs::symlink_metadata(&link)
+            .unwrap()
+            .file_type()
+            .is_symlink()
+    );
+    assert!(!has_permcheck_hook(&read_json(&real)));
+    let mode = fs::metadata(&real).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode, 0o600);
+}
+
+#[cfg(unix)]
+#[test]
+fn install_refuses_a_dangling_settings_symlink() {
+    use std::os::unix::fs::symlink;
+
+    // A link whose target is missing is left alone: replacing it with a regular
+    // file would silently detach the user's setup.
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path();
+    let rules = rules_file(home);
+    fs::create_dir_all(home.join(".claude")).unwrap();
+    let link = home.join(".claude").join("settings.json");
+    symlink("../missing/settings.json", &link).unwrap();
+
+    cmd(home, home)
+        .args(["--install", "--rules"])
+        .arg(&rules)
+        .assert()
+        .code(3);
+    assert!(
+        fs::symlink_metadata(&link)
+            .unwrap()
+            .file_type()
+            .is_symlink()
+    );
+}
