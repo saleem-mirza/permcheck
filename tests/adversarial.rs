@@ -769,3 +769,35 @@ fn tab_in_the_argument_slot_does_not_reach_the_allow() {
     // A tab between words is still allowed: the collapsed form has spaces.
     assert_eq!(decide("aws\tec2\tdescribe-instances"), Tier::Allow);
 }
+
+#[test]
+fn a_quoted_argument_is_one_token_for_a_deny_slot() {
+    // `aws "x y" delete-bucket` passes one argument, `x y`, which the slot must
+    // cover. Raw bytes showed the slot two tokens, so the deny never matched,
+    // with a space or (after the tab fix) a tab inside the quotes.
+    let rs =
+        load_rules_str(r#"{"permissions":{"allow":["Bash"],"deny":["Bash(aws * delete-*)"]}}"#)
+            .expect("crafted rules load");
+    let decide = |cmd: &str| evaluate(&rs, "Bash", &json!({ "command": cmd }), None).tier;
+    assert_eq!(decide("aws xy delete-bucket"), Tier::Deny);
+    assert_eq!(decide("aws \"x y\" delete-bucket"), Tier::Deny);
+    assert_eq!(decide("aws \"x\ty\" delete-bucket"), Tier::Deny);
+    assert_eq!(decide("aws 'x y' delete-bucket"), Tier::Deny);
+    assert_eq!(decide("/usr/bin/aws \"x y\" delete-bucket"), Tier::Deny);
+    // Two real words still do not fit one slot, and other commands are untouched.
+    assert_eq!(decide("aws x y delete-bucket"), Tier::Allow);
+    assert_eq!(decide("aws \"x y\" list-buckets"), Tier::Allow);
+}
+
+#[test]
+fn the_quoted_word_form_never_widens_an_allow() {
+    // The form only raises, so a slot allow does not start matching a quoted
+    // multi-word argument through it: the call stays at the fall-back.
+    let rs = load_rules_str(
+        r#"{"permissions":{"allow":["Bash(aws * describe-*)"],"defaultMode":"ask"}}"#,
+    )
+    .expect("crafted rules load");
+    let decide = |cmd: &str| evaluate(&rs, "Bash", &json!({ "command": cmd }), None).tier;
+    assert_eq!(decide("aws \"s3 rm\" describe-x"), Tier::Ask);
+    assert_eq!(decide("aws ec2 describe-instances"), Tier::Allow);
+}

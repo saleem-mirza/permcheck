@@ -144,7 +144,49 @@ pub(super) fn unit_tier(
             raise(rs, &mut verdict, candidate, budget)
         });
     }
+    if verdict.0 != Tier::Deny
+        && let Some(candidate) = quoted_whitespace_form(forms.raw())
+    {
+        raise(rs, &mut verdict, &candidate, budget);
+    }
     verdict
+}
+
+/// Stands in for whitespace inside one shell word. Any byte that does not end a
+/// token would do; a control character keeps it from meeting a rule's literal.
+const IN_WORD_SPACE: char = '\u{1f}';
+
+/// The unit as the shell splits it into words, with whitespace inside a quoted
+/// word replaced so a slot `*` sees that word as the one token it is (§6.5).
+/// `aws "x y" delete-bucket` has three words, but every other form shows the
+/// slot two, so `Bash(aws * delete-*)` matched none of them. An escalation form:
+/// it only raises, so it can add a deny or ask and never widen an allow. `None`
+/// when no word holds whitespace, which is the common case.
+fn quoted_whitespace_form(cmd: &str) -> Option<String> {
+    let words: Vec<ShellWord> = shell_words(cmd)
+        .into_iter()
+        .filter(|word| word.redirect.is_none())
+        .collect();
+    if !words.iter().any(|word| word.value.contains([' ', '\t'])) {
+        return None;
+    }
+    let command = words.iter().position(|word| !is_assignment(&word.value))?;
+    let mut out = String::with_capacity(cmd.len());
+    for (i, word) in words[command..].iter().enumerate() {
+        if i > 0 {
+            out.push(' ');
+        }
+        let value = if i == 0 {
+            command_name(&word.value)
+        } else {
+            &word.value
+        };
+        out.extend(value.chars().map(|c| match c {
+            ' ' | '\t' => IN_WORD_SPACE,
+            c => c,
+        }));
+    }
+    Some(out)
 }
 
 /// Decide one escalation candidate and fold it in, never lowering the verdict

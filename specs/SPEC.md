@@ -575,6 +575,14 @@ decomposes it and takes the **most restrictive** verdict.
      `node`, `deno`, `php`, `bun`, `lua`, `Rscript`, …); the policy stays in the
      rules.
 
+     A **quoted-word** form shows a slot `*` (§6.5) the words the shell will
+     pass. Whitespace inside one quoted word is replaced by a byte that does not
+     end a token, the words are joined by single spaces, and the command word is
+     reduced to its basename. `aws "x y" delete-bucket` passes three words, but
+     every other form shows the slot two, so `Bash(aws * delete-*)` matched none
+     of them. The form exists only when some word holds whitespace, and as an
+     escalation form it can add a deny or ask but never widen an allow.
+
      A **path-operand** form resolves every operand that names a path to the path
      it really names, exactly as a Path payload is resolved (§7.1, §7.2), and
      re-decides the rebuilt command. The shared shell-word lexer retains raw spans
