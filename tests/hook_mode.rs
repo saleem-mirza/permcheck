@@ -36,6 +36,20 @@ fn valid_event_emits_decision_and_exits_zero() {
 }
 
 #[test]
+fn duplicate_key_is_judged_by_its_last_value() {
+    // Claude Code's JSON.parse keeps the last `command`, so permcheck must judge
+    // that one too; a first-wins parser would allow `ls` while `aws` runs.
+    let f = rules_file(RULES);
+    hook(
+        f.path(),
+        r#"{"tool_name":"Bash","tool_input":{"command":"ls","command":"aws s3 ls"}}"#,
+    )
+    .success()
+    .stdout(predicates::str::contains(r#""permissionDecision":"deny""#))
+    .stdout(predicates::str::contains("aws s3 ls"));
+}
+
+#[test]
 fn unparseable_stdin_fails_closed() {
     let f = rules_file(RULES);
     hook(f.path(), "not json")
