@@ -147,6 +147,21 @@ pub(crate) fn path_candidates<'a>(payload: &'a str, cwd: Option<&str>) -> Vec<Co
     for form in resolve_path(payload, cwd).forms {
         push_unique(&mut v, form);
     }
+    // Windows path rules are lowercased at load. Fold each spelling once here,
+    // so the matcher does not copy the candidate for every rule it tests.
+    #[cfg(windows)]
+    let v = {
+        let mut folded = Vec::with_capacity(v.len());
+        for form in v {
+            let form = if form.bytes().any(|b| b.is_ascii_uppercase()) {
+                Cow::Owned(form.to_ascii_lowercase())
+            } else {
+                form
+            };
+            push_unique(&mut folded, form);
+        }
+        folded
+    };
     v
 }
 

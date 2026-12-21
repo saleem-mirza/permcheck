@@ -153,6 +153,13 @@ fn bench_path(c: &mut Criterion) {
                 "Glob",
                 json!({ "path": "~/.claude/skills/x" }),
             ), // ~ expansion
+            // A drive-letter path: separator folding, drive anchoring and case
+            // folding on Windows; an ordinary relative name elsewhere.
+            (
+                "read_windows_drive_ssh",
+                "Read",
+                json!({ "file_path": r"C:\Users\Dev\.ssh\id_rsa" }),
+            ),
         ],
     );
 }

@@ -77,6 +77,23 @@ fn windows_absolute_drive_payload_is_normalized() {
     );
 }
 
+// Windows-only: path candidates are case-folded once, before both the matcher and
+// the glob-operand cross-check, so an uppercase shell glob still reaches the deny.
+#[cfg(windows)]
+#[test]
+fn windows_uppercase_glob_operand_reaches_a_deny() {
+    let rs =
+        RuleSet::load_str(r#"{"allow":["Bash(cat:*)"],"deny":["Read(**/.ssh/id_rsa)"]}"#).unwrap();
+    assert_eq!(
+        decide_payload(&rs, "Read", r"C:\Users\Dev\.SSH\ID_RSA", None).tier,
+        Tier::Deny
+    );
+    assert_eq!(
+        permcheck::bash::decide_bash("cat C:/Users/Dev/.SSH/ID_*", &rs, None).tier,
+        Tier::Deny
+    );
+}
+
 // Windows-only: the filesystem is case-insensitive, so a differently-cased payload
 // opens the same file and must not slip past a deny. The drive letter's case must
 // not matter either. POSIX is case-sensitive by design.

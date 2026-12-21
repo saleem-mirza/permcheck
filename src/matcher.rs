@@ -633,9 +633,12 @@ impl PathMatcher {
     fn matches(&self, candidate: &str) -> bool {
         // On Windows the candidate is ASCII-lowercased to match the pattern,
         // which was folded the same way at compile time (case-insensitive FS).
+        // The engine's candidates arrive folded, so only other callers copy.
         // POSIX stays byte-exact and allocation-free on this hot path.
         #[cfg(windows)]
-        let candidate = candidate.to_ascii_lowercase();
+        if candidate.bytes().any(|b| b.is_ascii_uppercase()) {
+            return path_match(&self.0, candidate.to_ascii_lowercase().as_bytes());
+        }
         path_match(&self.0, candidate.as_bytes())
     }
 }
