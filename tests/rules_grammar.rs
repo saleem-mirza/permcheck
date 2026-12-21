@@ -146,3 +146,56 @@ fn order_index_is_file_order_allow_then_ask_then_deny() {
     assert!(idx(Tier::Allow) < idx(Tier::Ask));
     assert!(idx(Tier::Ask) < idx(Tier::Deny));
 }
+
+#[test]
+fn repeated_tools_keep_their_sources_and_tier_order() {
+    // The nested policy takes precedence and the last occurrence of a key wins.
+    let policy = r#"{
+        "deny": ["Ignored"],
+        "permissions": {
+            "deny": [null],
+            "deny": ["Read(//private/**)"],
+            "ask": ["Read(//tmp/caf\u00e9)"],
+            "allow": ["Read(//public/**)", "Write", "Read(//other)"]
+        }
+    }"#;
+    let rs = load(policy).unwrap();
+    assert!(rs.rules_for("Ignored").is_empty());
+    assert_eq!(rs.rules_for("Write"), &[1]);
+    assert_eq!(rs.rules_for("Read"), &[0, 2, 3, 4]);
+    let rule = &rs.rules[3];
+    assert_eq!(rule.source, "Read(//tmp/café)");
+    assert!(rule.matcher.matches("/tmp/café"));
+}
+
+#[test]
+fn exact_and_nested_prefix_selectors_keep_distinct_identities() {
+    let policy = r#"{
+        "allow": ["mcp__git__list"],
+        "ask": ["mcp__git__*"],
+        "deny": ["mcp__*", "*"]
+    }"#;
+    let rs = load(policy).unwrap();
+    assert_eq!(rs.rules_for("mcp__git__list"), &[0]);
+    assert!(rs.rules_for("mcp__git__*").is_empty());
+    let decide = |tool| permcheck::evaluate_payload(&rs, tool, "x", None);
+    assert_eq!(decide("mcp__git__list").tier, Tier::Allow);
+    assert_eq!(
+        decide("mcp__git__pull").reason,
+        "ask: x (matched mcp__git__*)"
+    );
+    assert_eq!(decide("mcp__db__list").reason, "deny: x (matched mcp__*)");
+    assert_eq!(decide("Other").reason, "deny: x (matched *)");
+}
+
+#[test]
+fn rule_limit_counts_repeated_tools_across_tiers() {
+    let mut policy = serde_json::json!({"allow": vec!["Read"; 4095], "ask": ["Read"]});
+    let rs = load(&policy.to_string()).unwrap();
+    assert_eq!(rs.rules_for("Read").len(), 4096);
+    policy["deny"] = serde_json::json!(["Read"]);
+    assert!(matches!(
+        load(&policy.to_string()),
+        Err(LoadError::LimitExceeded(_))
+    ));
+}

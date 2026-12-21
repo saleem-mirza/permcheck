@@ -142,6 +142,73 @@ fn universal_tool_ask_yields_to_exact_tool_allow() {
 }
 
 #[test]
+fn tools_without_string_payloads_require_a_bare_rule() {
+    // §5. A wildcard specifier must not turn the absence of a string field
+    // into an explicit allow. Exercise extraction as well as matching.
+    let glob = load_rules_str(r#"{"defaultMode":"ask","allow":["TodoWrite(*)"]}"#).unwrap();
+    let bare = load_rules_str(r#"{"defaultMode":"ask","allow":["TodoWrite"]}"#).unwrap();
+    for input in [json!({}), json!({"todos": []}), json!({"text": ""})] {
+        assert_eq!(evaluate(&bare, "TodoWrite", &input, None).tier, Tier::Allow);
+        let decision = evaluate(&glob, "TodoWrite", &input, None);
+        assert_eq!(decision.tier, Tier::Ask, "input: {input}");
+        assert_eq!(
+            decision.reason,
+            "ask: TodoWrite (no rule matched, defaultMode=ask)"
+        );
+    }
+}
+
+#[test]
+fn empty_payloads_skip_specifiers_in_every_tier() {
+    let rs = load_rules_str(
+        r#"{
+        "allow":["WebSearch(*)", "Read(/work/**)"],
+        "ask":["ExitPlanMode(**)"],
+        "deny":["mcp__demo__list(*)"]
+    }"#,
+    )
+    .unwrap();
+    for (tool, input) in [
+        ("Read", json!({})), // No path to resolve against /work.
+        ("WebSearch", json!({"query": ""})),
+        ("ExitPlanMode", json!({})),
+        ("mcp__demo__list", json!({"items": []})),
+    ] {
+        let decision = evaluate(&rs, tool, &input, Some("/work"));
+        assert_eq!(decision.tier, Tier::Deny, "{tool}");
+        assert_eq!(
+            decision.reason,
+            format!("deny: {tool} (no rule matched, defaultMode=deny)")
+        );
+    }
+}
+
+#[test]
+fn bare_selectors_keep_their_precedence_without_a_payload() {
+    let rs = load_rules_str(
+        r#"{
+        "allow":["mcp__demo__list"],
+        "deny":["mcp__demo__*", "mcp__demo__list(*)"]
+    }"#,
+    )
+    .unwrap();
+    let empty = json!({"items": []});
+    assert_eq!(
+        evaluate(&rs, "mcp__demo__list", &empty, None).tier,
+        Tier::Allow
+    );
+    assert_eq!(
+        evaluate(&rs, "mcp__demo__other", &empty, None).reason,
+        "deny: mcp__demo__other (matched mcp__demo__*)"
+    );
+    // Supplying a real string reactivates the exact tool's payload deny.
+    assert_eq!(
+        evaluate(&rs, "mcp__demo__list", &json!({"query": "x"}), None).tier,
+        Tier::Deny
+    );
+}
+
+#[test]
 fn oversized_payload_fails_closed() {
     let rules = r#"{"allow":["*"]}"#;
     assert_eq!(
@@ -168,5 +235,13 @@ fn aggregate_matcher_work_budget_fails_closed() {
         "defaultMode": "ask",
     })
     .to_string();
-    assert_eq!(tier(&rules, "WebSearch", &"a".repeat(32_000)), Tier::Deny);
+    let rs = load_rules_str(&rules).unwrap();
+    let decision = evaluate(
+        &rs,
+        "WebSearch",
+        &json!({"query": "a".repeat(32_000)}),
+        None,
+    );
+    assert_eq!(decision.tier, Tier::Deny);
+    assert!(decision.reason.ends_with("(blocked by a safety limit)"));
 }

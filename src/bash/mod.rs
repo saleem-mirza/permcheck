@@ -32,8 +32,8 @@ struct Why<'a> {
     stage: Option<&'a str>,
     /// Set when the file-access cross-check raised the unit to `deny`.
     cross: Option<CrossHit>,
-    /// Index into `rs.rules` of the rule that set the tier.
-    rule: Option<usize>,
+    /// The unit or wrapper verdict before any file-access cross-check.
+    clause: Clause<'a>,
     tier: Tier,
 }
 
@@ -56,31 +56,25 @@ impl fmt::Display for WhyClause<'_> {
                 Clipped(why.unit)
             )?;
         }
-        let named = why.rule.map(|idx| self.rs.rules[idx].source.as_str());
-        match (&why.cross, why.stage, named) {
-            (Some(hit), _, Some(rule)) => write!(
-                f,
-                "reaches denied path \"{}\" via {rule}",
-                Clipped(&hit.operand)
-            ),
-            // No rule to name means a §9.1 limit stopped the scan, not that a
-            // rule denied the path. Claiming the latter sends the operator
-            // looking for a rule that does not exist.
-            (Some(hit), _, None) => write!(
-                f,
-                "could not check path \"{}\": blocked by a safety limit",
-                Clipped(&hit.operand)
-            ),
-            (None, Some(stage), Some(rule)) => {
-                write!(f, "wrapper stage \"{}\" matched {rule}", Clipped(stage))
-            }
-            (None, _, Some(rule)) => write!(f, "matched {rule}"),
-            // No rule to name: the fall-back applied, or a §9.1 limit denied first.
-            (None, _, None) if why.tier == self.rs.default_tier => {
-                write!(f, "{}", Clause::FallBack(self.rs.default_tier))
-            }
-            (None, _, None) => write!(f, "blocked by a safety limit"),
+        if let Some(hit) = &why.cross {
+            return match hit.rule {
+                Some(idx) => write!(
+                    f,
+                    "reaches denied path \"{}\" via {}",
+                    Clipped(&hit.operand),
+                    self.rs.rules[idx].source
+                ),
+                None => write!(
+                    f,
+                    "could not check path \"{}\": blocked by a safety limit",
+                    Clipped(&hit.operand)
+                ),
+            };
         }
+        if let (Some(stage), Clause::Rule(_)) = (why.stage, &why.clause) {
+            write!(f, "wrapper stage \"{}\" ", Clipped(stage))?;
+        }
+        write!(f, "{}", why.clause)
     }
 }
 
@@ -132,7 +126,7 @@ pub fn decide_bash(command: &str, rs: &RuleSet, cwd: Option<&str>) -> Decision {
         }
         let cmd = strip_env_assignments(unit);
         let forms = identity_forms(cmd);
-        let (mut tier, mut rule) = unit_tier(rs, &forms, cwd, &mut budget);
+        let (mut tier, mut clause) = unit_tier(rs, &forms, cwd, &mut budget);
         let mut stage_used = None;
         // Each peel stage is decided too, since a rule naming a wrapper only
         // matches in head position. Raises only, so `deny` ends the walk; `ask`
@@ -144,11 +138,11 @@ pub fn decide_bash(command: &str, rs: &RuleSet, cwd: Option<&str>) -> Decision {
                 return Decision::deny_msg("bash: unit has more than 32 leading wrappers");
             }
             for stage in stages {
-                let (stage_tier, stage_rule) =
+                let (stage_tier, stage_clause) =
                     unit_tier(rs, &identity_forms(stage), cwd, &mut budget);
                 if stage_tier > tier {
                     tier = stage_tier;
-                    rule = stage_rule;
+                    clause = stage_clause;
                     stage_used = Some(stage);
                 }
                 if tier == Tier::Deny {
@@ -162,7 +156,6 @@ pub fn decide_bash(command: &str, rs: &RuleSet, cwd: Option<&str>) -> Decision {
             && let Some(hit) = cross_check(rs, cmd, cwd, &mut budget)
         {
             tier = Tier::Deny;
-            rule = hit.rule;
             cross = Some(hit);
         }
         let why = Why {
@@ -171,7 +164,7 @@ pub fn decide_bash(command: &str, rs: &RuleSet, cwd: Option<&str>) -> Decision {
             unit,
             stage: stage_used,
             cross,
-            rule,
+            clause,
             tier,
         };
         if tier == Tier::Deny {

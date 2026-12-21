@@ -4,43 +4,44 @@
 
 #[cfg(windows)]
 use crate::matcher::normalize_root;
-use crate::matcher::{WorkBudget, is_absolute};
+use crate::matcher::{Matcher, WorkBudget, is_absolute};
 use crate::rules::{CompiledRule, MAX_PAYLOAD_BYTES, RuleSet};
 use crate::types::{Decision, Family, Tier};
 use std::borrow::Cow;
 
-/// Decide the tier for `tool`, plus the rule that set it as an index into
-/// `rs.rules` (§6.3, §2.1). A matching deny holds unless an allow/ask is a strict
+/// Decide the tier for `tool` and what set it (§6.3, §2.1).
+/// A matching deny holds unless an allow/ask is a strict
 /// carve-out of it. `None` means nothing matched, so the caller falls back (§6.4).
-pub(crate) fn decide_hit<S: AsRef<str>>(
-    rs: &RuleSet,
+pub(crate) fn decide_hit<'a, S: AsRef<str>>(
+    rs: &'a RuleSet,
     tool: &str,
     candidates: &[S],
     budget: &mut WorkBudget,
-) -> Option<(Tier, Option<usize>)> {
+) -> Option<(Tier, Clause<'a>)> {
     if candidates
         .iter()
         .any(|candidate| candidate.as_ref().len() > MAX_PAYLOAD_BYTES)
     {
-        return Some((Tier::Deny, None));
+        return Some((Tier::Deny, Clause::SafetyLimit));
     }
     // Rule indices are tier-ordered Allow -> Ask -> Deny, so by the time a deny
     // matches every possible carve-out has been seen and an uncarved deny can
     // return at once. The inline array plus lazy spill keeps that off the heap.
     const CAP: usize = 8;
-    let mut buf: [Option<&CompiledRule>; CAP] = [None; CAP];
+    let mut buf = [0usize; CAP];
     let mut n = 0usize;
-    let mut spill: Vec<&CompiledRule> = Vec::new();
-    let mut best_carve: Option<(usize, &CompiledRule)> = None;
+    let mut spill = Vec::new();
+    let mut best_carve: Option<usize> = None;
     let mut last_tier = Tier::Allow;
-    for &idx in rs.matching_rule_indices(tool).iter() {
+    'rules: for &idx in rs.matching_rule_indices(tool).iter() {
         let rule = &rs.rules[idx];
         debug_assert!(
             last_tier <= rule.tier,
             "rule index must remain tier-ordered"
         );
         last_tier = rule.tier;
-        let mut matched = false;
+        // An empty candidate list means no payload. Only bare rules apply (§5).
+        let mut matched = candidates.is_empty() && matches!(rule.matcher, Matcher::Bare);
         for candidate in candidates {
             match rule
                 .matcher
@@ -51,37 +52,42 @@ pub(crate) fn decide_hit<S: AsRef<str>>(
                     break;
                 }
                 Ok(false) => {}
-                Err(()) => return Some((Tier::Deny, None)),
+                Err(()) => return Some((Tier::Deny, Clause::SafetyLimit)),
             }
         }
         if !matched {
             continue;
         }
         if rule.tier == Tier::Deny {
-            let carved = buf[..n]
-                .iter()
-                .flatten()
-                .copied()
-                .chain(spill.iter().copied())
-                .any(|carve| rs.is_strict_carve_out(carve, rule));
-            if !carved {
-                return Some((Tier::Deny, Some(idx)));
+            // Specificity predicts which proof to try first. A lower-ranked
+            // candidate may be the only exception to this particular deny.
+            if let Some(best) = best_carve {
+                let others = buf[..n].iter().chain(&spill).filter(|&&i| i != best);
+                for &i in std::iter::once(&best).chain(others) {
+                    match rs.is_strict_carve_out(&rs.rules[i], rule, &mut budget.containment) {
+                        Ok(true) => continue 'rules,
+                        Ok(false) => {}
+                        Err(()) => return Some((Tier::Deny, Clause::SafetyLimit)),
+                    }
+                }
             }
-            continue;
+            return Some((Tier::Deny, Clause::Rule(&rule.source)));
         }
         if n < CAP {
-            buf[n] = Some(rule);
+            buf[n] = idx;
             n += 1;
         } else {
-            spill.push(rule);
+            spill.push(idx);
         }
-        best_carve = Some(match best_carve {
-            None => (idx, rule),
-            Some((_, current)) if selection_key(rule) > selection_key(current) => (idx, rule),
-            Some(current) => current,
-        });
+        if best_carve.is_none_or(|current| selection_key(rule) > selection_key(&rs.rules[current]))
+        {
+            best_carve = Some(idx);
+        }
     }
-    best_carve.map(|(idx, rule)| (rule.tier, Some(idx)))
+    best_carve.map(|idx| {
+        let rule = &rs.rules[idx];
+        (rule.tier, Clause::Rule(&rule.source))
+    })
 }
 
 /// Winner-selection ordering (§6.3): maximize specificity, then tier (`ask` over
@@ -97,19 +103,17 @@ pub fn decide_payload(rs: &RuleSet, tool: &str, payload: &str, cwd: Option<&str>
         return Decision::deny_msg("payload exceeds the 32768-byte safety limit");
     }
     let candidates = match Family::from_tool(tool) {
+        // No payload means no string to glob or resolve against cwd.
+        _ if payload.is_empty() => Vec::new(),
         Family::Path => path_candidates(payload, cwd),
         _ => generic_candidates(payload),
     };
     let mut budget = WorkBudget::new();
     // Fall-back §6.4. A single call is a one-statement list, attributed like a
     // Bash unit (§2.1).
-    let hit = decide_hit(rs, tool, &candidates, &mut budget);
-    let tier = hit.map_or(rs.default_tier, |(tier, _)| tier);
-    Decision::for_call_because(tier, tool, payload, || match hit {
-        Some((_, Some(idx))) => Some(Clause::Rule(&rs.rules[idx].source)),
-        Some((_, None)) => None,
-        None => Some(Clause::FallBack(rs.default_tier)),
-    })
+    let (tier, clause) = decide_hit(rs, tool, &candidates, &mut budget)
+        .unwrap_or((rs.default_tier, Clause::FallBack(rs.default_tier)));
+    Decision::for_call_because(tier, tool, payload, || Some(clause))
 }
 
 /// Why a call got its tier, rendered into the reason (§2.1). A `Display` rather
@@ -120,6 +124,8 @@ pub(crate) enum Clause<'a> {
     /// Nothing matched. Naming the configured mode is what separates a policy
     /// hole from a policy decision (§6.4).
     FallBack(Tier),
+    /// The engine ran out of work before it could decide by rule.
+    SafetyLimit,
 }
 
 impl std::fmt::Display for Clause<'_> {
@@ -127,6 +133,7 @@ impl std::fmt::Display for Clause<'_> {
         match self {
             Clause::Rule(source) => write!(f, "matched {source}"),
             Clause::FallBack(tier) => write!(f, "no rule matched, defaultMode={}", tier.label()),
+            Clause::SafetyLimit => f.write_str("blocked by a safety limit"),
         }
     }
 }

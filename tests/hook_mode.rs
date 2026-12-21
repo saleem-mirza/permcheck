@@ -36,6 +36,27 @@ fn valid_event_emits_decision_and_exits_zero() {
 }
 
 #[test]
+fn containment_limit_is_shared_by_bash_statements_even_with_default_deny() {
+    // The first 499 attempts use prefix checks alone. The lower-ranked ask
+    // is the only carve-out. Each statement fits, but together they exceed
+    // the decision limit without exhausting any individual proof.
+    let policy = serde_json::json!({
+        "allow": vec!["Bash(* status)"; 499],
+        "ask": ["Bash(git s*)"],
+        "deny": vec!["Bash(git:*)"; 251]
+    });
+    let f = rules_file(&policy.to_string());
+    hook(
+        f.path(),
+        r#"{"tool_name":"Bash","tool_input":{"command":"git status; git status"}}"#,
+    )
+    .success()
+    .stdout(predicates::str::contains(r#""permissionDecision":"deny""#))
+    .stdout(predicates::str::contains("statement 2 of 2"))
+    .stdout(predicates::str::contains("blocked by a safety limit"));
+}
+
+#[test]
 fn duplicate_key_is_judged_by_its_last_value() {
     // Claude Code's JSON.parse keeps the last `command`, so permcheck must judge
     // that one too; a first-wins parser would allow `ls` while `aws` runs.
@@ -109,6 +130,17 @@ fn empty_payload_tool_reports_tool_name_in_reason() {
         .success()
         .stdout(predicates::str::contains(
             r#""permissionDecisionReason":"allow: TodoWrite""#,
+        ));
+}
+
+#[test]
+fn missing_tool_input_does_not_match_a_wildcard_specifier() {
+    let f = rules_file(r#"{"defaultMode":"ask","allow":["TodoWrite(*)"]}"#);
+    hook(f.path(), r#"{"tool_name":"TodoWrite"}"#)
+        .success()
+        .stdout(predicates::str::contains(r#""permissionDecision":"ask""#))
+        .stdout(predicates::str::contains(
+            "ask: TodoWrite (no rule matched, defaultMode=ask)",
         ));
 }
 

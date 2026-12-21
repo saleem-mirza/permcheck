@@ -28,6 +28,14 @@ fn exit_codes_map_to_tiers() {
 }
 
 #[test]
+fn omitted_and_empty_payloads_skip_specifiers() {
+    let f = rules_file(r#"{"defaultMode":"ask","allow":["Demo(*)"]}"#);
+    assert_eq!(exit_code(&["Demo"], f.path()), 1);
+    assert_eq!(exit_code(&["Demo", ""], f.path()), 1);
+    assert_eq!(exit_code(&["Demo", "x"], f.path()), 0);
+}
+
+#[test]
 fn json_mode_prints_decision_object_and_exits_zero() {
     let f = rules_file(RULES);
     Command::cargo_bin("permcheck")

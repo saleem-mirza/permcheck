@@ -1,0 +1,2 @@
+# The plugin is sourced by Git Bash on Windows as well as by Unix shells.
+plugin/hooks/*.sh text eol=lf

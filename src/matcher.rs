@@ -20,22 +20,50 @@ const MAX_MATCH_STATES: usize = 2_000_000;
 /// of individually valid misses from accumulating into seconds of hook latency.
 const MAX_DECISION_MATCH_STATES: usize = 20_000_000;
 
-/// Remaining matcher work for one complete decision. Created at the family
+/// Each direction of one containment proof can visit this many fresh states.
+const MAX_PROOF_STATES: usize = 100_000;
+
+/// Charge each attempted exception/deny pair, witness scan and proof visit.
+/// This counts transitions even when a proof immediately hits a cached state.
+const MAX_DECISION_CONTAINMENT_WORK: usize = 250_000;
+
+pub(crate) struct ContainmentBudget(usize);
+
+impl ContainmentBudget {
+    fn new() -> Self {
+        Self(MAX_DECISION_CONTAINMENT_WORK)
+    }
+
+    /// Author-time lint uses only the per-proof limits for each pair.
+    pub(crate) fn for_lint() -> Self {
+        Self(usize::MAX)
+    }
+
+    pub(crate) fn charge(&mut self, units: usize) -> Result<(), ()> {
+        self.0 = self.0.checked_sub(units).ok_or(())?;
+        Ok(())
+    }
+}
+
+/// Independent limits for one complete decision. Created at the family
 /// boundary and threaded through every normalized form and cross-check.
 pub(crate) struct WorkBudget {
     remaining: usize,
+    pub(crate) containment: ContainmentBudget,
 }
 
 impl WorkBudget {
     pub(crate) fn new() -> Self {
         Self {
             remaining: MAX_DECISION_MATCH_STATES,
+            containment: ContainmentBudget::new(),
         }
     }
 
     fn single_match() -> Self {
         Self {
             remaining: MAX_MATCH_STATES,
+            containment: ContainmentBudget::new(),
         }
     }
 
@@ -437,21 +465,7 @@ fn nfa_match_bits(text: &[u8], toks: &[PToken], sep: u8) -> bool {
     epsilon_closure_bits(&mut current, toks);
 
     for &ch in text {
-        let mut next: u128 = 0;
-        let mut live = current;
-        while live != 0 {
-            let i = live.trailing_zeros() as usize;
-            live &= live - 1;
-            // The accepting position past the last token carries no transition.
-            let Some(tok) = toks.get(i) else { continue };
-            match *tok {
-                PToken::Lit(expected) if expected == ch => next |= 1u128 << (i + 1),
-                PToken::Ques if !ends_token(ch, sep) => next |= 1u128 << (i + 1),
-                PToken::Star if !ends_token(ch, sep) => next |= 1u128 << i,
-                PToken::DStar => next |= 1u128 << i,
-                PToken::Lit(_) | PToken::Ques | PToken::Star => {}
-            }
-        }
+        let mut next = step_bits(toks, current, ch, sep);
         epsilon_closure_bits(&mut next, toks);
         if next == 0 {
             return false;
@@ -459,6 +473,26 @@ fn nfa_match_bits(text: &[u8], toks: &[PToken], sep: u8) -> bool {
         current = next;
     }
     current & (1u128 << toks.len()) != 0
+}
+
+/// Consume one byte from the live states, before adding any epsilon moves.
+/// Shared by Bash matching and the containment proof.
+fn step_bits(toks: &[PToken], mut live: u128, ch: u8, sep: u8) -> u128 {
+    let mut next: u128 = 0;
+    while live != 0 {
+        let i = live.trailing_zeros() as usize;
+        live &= live - 1;
+        // The accepting position past the last token carries no transition.
+        let Some(tok) = toks.get(i) else { continue };
+        match *tok {
+            PToken::Lit(expected) if expected == ch => next |= 1u128 << (i + 1),
+            PToken::Ques if !ends_token(ch, sep) => next |= 1u128 << (i + 1),
+            PToken::Star if !ends_token(ch, sep) => next |= 1u128 << i,
+            PToken::DStar => next |= 1u128 << i,
+            PToken::Lit(_) | PToken::Ques | PToken::Star => {}
+        }
+    }
+    next
 }
 
 /// [`epsilon_closure`] over a bitset, walking set positions rather than every
@@ -554,17 +588,12 @@ pub struct PathMatcher(Vec<PToken>);
 impl PathMatcher {
     fn compile(spec: &str) -> PathMatcher {
         // Root markers and `~` expansion happen before tokenizing.
-        let owned;
-        let normalized: &str = if let Some(expanded) = expand_tilde(spec) {
-            owned = expanded;
-            &owned
-        } else if let Some(rest) = spec.strip_prefix("//") {
-            // Leading `//` root marker: strip one slash, leaving an
-            // absolute-rooted glob.
-            owned = format!("/{rest}");
-            &owned
-        } else {
-            spec
+        let expanded = expand_tilde(spec);
+        let normalized = match expanded.as_deref() {
+            Some(path) => path,
+            // Drop exactly one slash from the `//` root marker.
+            None if spec.starts_with("//") => &spec[1..],
+            None => spec,
         };
 
         // Windows paths are case-insensitive, so fold the pattern to ASCII
@@ -771,37 +800,79 @@ fn tokens_share_char(a: PToken, b: PToken) -> bool {
 
 // --- Containment / carve-out subset test (§6.3) ------------------------------
 
-/// True when every payload `a` matches is also matched by `d` (`L(a) ⊆ L(d)`), so
-/// an allow/ask rule is a genuine carve-out of a deny and overrides it (§6.3).
-/// Sound but incomplete: it proves `true` or answers `false`, never guessing.
-pub(crate) fn matcher_subset(a: &Matcher, d: &Matcher) -> bool {
-    match (a, d) {
-        // A bare deny matches everything, so any allow is a subset of it.
-        (_, Matcher::Bare) => true,
-        // A bare allow (matches everything) refines only a universal deny.
-        (Matcher::Bare, _) => is_universal(d),
-        (Matcher::Path(pa), Matcher::Path(pd)) => tokens_subset(&pa.0, &pd.0, b'/'),
-        (Matcher::Generic(ga), Matcher::Generic(gd)) => tokens_subset(
-            &glob_to_tokens(ga.0.as_bytes()),
-            &glob_to_tokens(gd.0.as_bytes()),
-            b'/',
-        ),
-        (Matcher::Bash(ba), Matcher::Bash(bd)) => bash_subset(ba, bd),
-        // Cross-family rules never share a tool, so this is unreachable in
-        // practice; conservatively not a subset.
-        _ => false,
+/// Evidence for `L(a) ⊆ L(d)`. Only a counterexample establishes `Disproven`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Containment {
+    Proven,
+    Disproven,
+    Unknown,
+}
+
+impl Containment {
+    fn exact(subset: bool) -> Self {
+        if subset {
+            Self::Proven
+        } else {
+            Self::Disproven
+        }
     }
 }
 
+/// A local proof limit yields `Ok(Unknown)` so another candidate can succeed.
+/// Exhausting the decision's shared budget aborts the entire search.
+type ProofResult = Result<Containment, ()>;
+
+pub(crate) fn matcher_subset(
+    a: &Matcher,
+    d: &Matcher,
+    work: &mut ContainmentBudget,
+) -> ProofResult {
+    Ok(match (a, d) {
+        (_, Matcher::Bare) => Containment::Proven,
+        (Matcher::Bare, _) => Containment::exact(is_universal(d)),
+        (Matcher::Path(pa), Matcher::Path(pd)) => tokens_subset(&pa.0, &pd.0, Family::Path, work)?,
+        (Matcher::Generic(ga), Matcher::Generic(gd)) => tokens_subset(
+            &glob_to_tokens(ga.0.as_bytes()),
+            &glob_to_tokens(gd.0.as_bytes()),
+            Family::Generic,
+            work,
+        )?,
+        (Matcher::Bash(ba), Matcher::Bash(bd)) => bash_subset(ba, bd, work)?,
+        // Different non-bare families never share a tool.
+        _ => Containment::Unknown,
+    })
+}
+
 /// Does this matcher accept every possible payload?
-fn is_universal(m: &Matcher) -> bool {
+pub(crate) fn is_universal(m: &Matcher) -> bool {
     match m {
         Matcher::Bare => true,
-        Matcher::Path(p) => matches!(p.0.as_slice(), [PToken::DStar]),
-        Matcher::Generic(g) => g.0 == "*",
+        Matcher::Path(p) => path_is_universal(&p.0),
+        // Stripping `domain:` can leave an empty pattern, which matches only "".
+        Matcher::Generic(g) => !g.0.is_empty() && g.0.bytes().all(|b| b == b'*'),
         Matcher::Bash(BashMatcher::Glob(g)) => g.toks.as_slice() == [PToken::DStar],
         Matcher::Bash(BashMatcher::Prefix(_)) => false,
     }
+}
+
+/// A universal path must match the empty string, so its only possible pieces
+/// are `*`, `**` and the optional directory prefix `**/`. A free `**` covers
+/// everything. Otherwise `**/` must be followed by a `*` for the last segment.
+fn path_is_universal(tokens: &[PToken]) -> bool {
+    use PToken::*;
+    let mut tokens = tokens.iter().copied().peekable();
+    let mut saw_dirs = false;
+    let mut universal = false;
+    while let Some(token) = tokens.next() {
+        match token {
+            DStar if tokens.next_if_eq(&Lit(b'/')).is_some() => saw_dirs = true,
+            DStar => universal = true,
+            Star => universal |= saw_dirs,
+            // Even after a spanning wildcard, a required token rules out "".
+            Lit(_) | Ques => return false,
+        }
+    }
+    universal
 }
 
 /// Compile a `*`-only glob (Bash `Glob`, Generic) into path tokens: `*` becomes
@@ -835,50 +906,105 @@ fn prefix_covers(pre: &str, cmd: &str) -> bool {
 }
 
 /// Subset test between two Bash specifiers.
-fn bash_subset(a: &BashMatcher, d: &BashMatcher) -> bool {
-    match (a, d) {
+fn bash_subset(a: &BashMatcher, d: &BashMatcher, work: &mut ContainmentBudget) -> ProofResult {
+    Ok(match (a, d) {
         // `L(a-prefix) ⊆ L(d-prefix)` when `d` commits before `a` varies, i.e. `a`
         // (the shortest string `a` accepts) is itself accepted by `d`.
-        (BashMatcher::Prefix(pa), BashMatcher::Prefix(pd)) => prefix_covers(pd, pa),
+        (BashMatcher::Prefix(pa), BashMatcher::Prefix(pd)) => {
+            Containment::exact(prefix_covers(pd, pa))
+        }
         // A glob whose fixed leading literal already clears `d`'s prefix boundary
         // is contained in the prefix (`aws * describe-* ⊆ aws:*`).
         (BashMatcher::Glob(ga), BashMatcher::Prefix(pd)) => {
             if !ga.raw.contains('*') {
-                return prefix_covers(pd, &ga.raw);
+                return Ok(Containment::exact(prefix_covers(pd, &ga.raw)));
             }
             let lit = ga.raw.split('*').next().unwrap_or(&ga.raw);
-            lit.len() > pd.len()
-                && lit.starts_with(pd)
-                && lit.as_bytes()[pd.len()].is_ascii_whitespace()
+            Containment::exact(
+                lit.len() > pd.len()
+                    && lit.starts_with(pd)
+                    && lit.as_bytes()[pd.len()].is_ascii_whitespace(),
+            )
         }
         // Space is the token separator for both Bash globs.
-        (BashMatcher::Glob(ga), BashMatcher::Glob(gd)) => tokens_subset(&ga.toks, &gd.toks, b' '),
+        (BashMatcher::Glob(ga), BashMatcher::Glob(gd)) => {
+            tokens_subset(&ga.toks, &gd.toks, Family::Bash, work)?
+        }
         // A prefix's language is `pre`, or `pre` + whitespace + anything.
         // Over-approximate as `pre` + `**` (more strings, so subset stays sound).
         // The prefix side keeps every `*` spanning, the safe reading for `cmd:*`.
         (BashMatcher::Prefix(pa), BashMatcher::Glob(gd)) => {
             let mut toks = glob_to_tokens(pa.as_bytes());
             toks.push(PToken::DStar);
-            tokens_subset(&toks, &gd.toks, b' ')
+            let result = tokens_subset(&toks, &gd.toks, Family::Bash, work)?;
+            // A counterexample to the approximation may be outside the prefix.
+            // The bare command itself is a witness if the glob rejects it.
+            // A literal glob can never cover both the command and its arguments.
+            if result == Containment::Disproven && gd.raw.contains('*') {
+                // Reserve the full witness before rechecking the bare command.
+                work.charge(pa.len())?;
+                if nfa_match(pa.as_bytes(), &gd.toks, b' ') {
+                    return Ok(Containment::Unknown);
+                }
+            }
+            result
         }
-    }
+    })
 }
 
-/// Sound, incomplete decision of `L(a) ⊆ L(d)` over path-glob tokens. `d` becomes a
-/// DFA by on-the-fly subset construction; `a` is walked with its wildcards
-/// universally quantified. Oversized or over-budget input answers `false`.
-fn tokens_subset(a: &[PToken], d: &[PToken], sep: u8) -> bool {
-    // `dstate` is a bitset over positions `0..=d.len()`, so `d.len()` must index
-    // into a u128. Oversized patterns (never real rules) fail closed.
-    if d.len() >= 127 || a.len() >= 127 {
-        return false;
+/// Positions where the path matcher can skip both tokens of `**/` on entry.
+fn optional_dirs(tokens: &[PToken], family: Family) -> u128 {
+    if family != Family::Path {
+        return 0;
     }
-    if shortest_witness_rejected(a, d, sep) {
-        return false;
+    let mut dirs = 0;
+    for (i, pair) in tokens.windows(2).enumerate() {
+        if pair == [PToken::DStar, PToken::Lit(b'/')] {
+            dirs |= 1u128 << i;
+        }
+    }
+    dirs
+}
+
+/// Walk `a` with its wildcards universally quantified, tracking the set of live
+/// positions in `d`. Both directions of a strictness check need reliable answers.
+fn tokens_subset(
+    a: &[PToken],
+    d: &[PToken],
+    family: Family,
+    work: &mut ContainmentBudget,
+) -> ProofResult {
+    tokens_subset_with_budget(a, d, family, MAX_PROOF_STATES, work)
+}
+
+fn tokens_subset_with_budget(
+    a: &[PToken],
+    d: &[PToken],
+    family: Family,
+    budget: usize,
+    work: &mut ContainmentBudget,
+) -> ProofResult {
+    use Containment::*;
+    if d.len() >= 127 || a.len() >= 127 {
+        return Ok(Unknown);
+    }
+    // Both languages require these exact leading bytes. Drop them once so
+    // neither the ordinary proof nor a directory recheck has to explore them.
+    let shared = a
+        .iter()
+        .zip(d)
+        .take_while(|(x, y)| x == y && matches!(x, PToken::Lit(_)))
+        .count();
+    let (a, d) = (&a[shared..], &d[shared..]);
+    let sep = if family == Family::Bash { b' ' } else { b'/' };
+    let rejected = shortest_witness_rejected(a, d, sep, work)?;
+    let d_dirs = optional_dirs(d, family);
+    if rejected && d_dirs == 0 {
+        return Ok(Disproven);
     }
     let lits = d_literals(d);
     let Some(fresh) = fresh_byte(&lits, sep) else {
-        return false;
+        return Ok(Unknown);
     };
     // Representative characters an `a`-wildcard adversary may pick. The separator
     // (`/` for paths, space for Bash) is kept separate because `?`/`*` reject it
@@ -893,41 +1019,68 @@ fn tokens_subset(a: &[PToken], d: &[PToken], sep: u8) -> bool {
     // Every token-ending byte is its own class: `?`/`*` reject it, `**` accepts it.
     reps_all.extend([sep, b'\t'].into_iter().filter(|&b| ends_token(b, sep)));
 
-    let start = closure_d(d, 1u128);
     let mut ctx = InclCtx {
         d,
         sep,
+        a_dirs: 0,
+        d_dirs: 0,
         reps_nonsep: &reps_nonsep,
         reps_all: &reps_all,
         seen: std::collections::HashSet::new(),
-        budget: 100_000,
+        budget,
+        work,
     };
-    incl(a, 0, start, &mut ctx)
+    let plain = if rejected {
+        Disproven
+    } else {
+        incl(a, 0, closure_d(d, 1, 0), &mut ctx)?
+    };
+
+    // §6.3 keeps the conservative proof with required slashes. Making them
+    // optional can invalidate a proof only by enlarging a, or a counterexample
+    // only by enlarging d. Recheck just those cases with the matcher's semantics,
+    // reusing the same storage and remaining visit budget.
+    let a_dirs = optional_dirs(a, family);
+    if (plain == Proven && a_dirs != 0) || (plain == Disproven && d_dirs != 0) {
+        ctx.seen.clear();
+        ctx.a_dirs = a_dirs;
+        ctx.d_dirs = d_dirs;
+        if incl(a, 0, closure_d(d, 1, d_dirs), &mut ctx)? != plain {
+            return Ok(Unknown);
+        }
+    }
+    Ok(plain)
 }
 
 /// Reject a pair before [`incl`] allocates its representative sets and visit table.
 /// Sound because it tries exactly `incl`'s first branch, every `a` wildcard matching
 /// empty, through the same model. Skipped when `a` has a `?`, which must consume.
-fn shortest_witness_rejected(a: &[PToken], d: &[PToken], sep: u8) -> bool {
+fn shortest_witness_rejected(
+    a: &[PToken],
+    d: &[PToken],
+    sep: u8,
+    work: &mut ContainmentBudget,
+) -> Result<bool, ()> {
     if a.iter().any(|token| matches!(token, PToken::Ques)) {
-        return false;
+        return Ok(false);
     }
     // Cheap gate first: every `d` literal must be consumed by that exact character,
     // so any string `d` accepts carries `d`'s literals in order. Two pointers, where
     // the walk below is a `u128` transition per `d` position per character.
     if !d_literals_are_subsequence(a, d) {
-        return true;
+        return Ok(true);
     }
-    let mut dstate = closure_d(d, 1u128);
+    let mut dstate = closure_d(d, 1, 0);
     for token in a {
         if let PToken::Lit(c) = token {
-            dstate = step_d(d, dstate, *c, sep);
+            work.charge(1)?;
+            dstate = step_d(d, dstate, *c, sep, 0);
             if dstate == 0 {
-                return true; // `d` is dead: it rejects a string `a` accepts.
+                return Ok(true); // `d` is dead: it rejects a string `a` accepts.
             }
         }
     }
-    dstate & (1u128 << d.len()) == 0
+    Ok(dstate & (1u128 << d.len()) == 0)
 }
 
 /// Are `d`'s literal bytes an ordered subsequence of `a`'s? Necessary for `d` to
@@ -952,67 +1105,76 @@ fn d_literals_are_subsequence(a: &[PToken], d: &[PToken]) -> bool {
 struct InclCtx<'a> {
     d: &'a [PToken],
     sep: u8,
+    a_dirs: u128,
+    d_dirs: u128,
     reps_nonsep: &'a [u8],
     reps_all: &'a [u8],
     seen: std::collections::HashSet<(usize, u128)>,
     budget: usize,
+    work: &'a mut ContainmentBudget,
 }
 
-fn incl(a: &[PToken], i: usize, dstate: u128, ctx: &mut InclCtx) -> bool {
+fn incl(a: &[PToken], i: usize, dstate: u128, ctx: &mut InclCtx) -> ProofResult {
+    use Containment::*;
+    // The transition already cost work even for a dead state or a cycle.
+    // The local proof limit still counts only newly explored states.
+    ctx.work.charge(1)?;
     // `d` has died: a string `a` produces is rejected by `d`, so not a subset.
     if dstate == 0 {
-        return false;
-    }
-    if ctx.budget == 0 {
-        return false; // ran out of exploration budget: fail closed.
+        return Ok(Disproven);
     }
     if !ctx.seen.insert((i, dstate)) {
-        return true; // already under evaluation: no new violation on this cycle.
+        return Ok(Proven); // already under evaluation: no new violation on this cycle.
+    }
+    if ctx.budget == 0 {
+        return Ok(Unknown);
     }
     ctx.budget -= 1;
-    let accepting = dstate & (1u128 << ctx.d.len()) != 0;
     if i == a.len() {
-        return accepting; // `a` ends; `d` must accept the empty continuation.
+        return Ok(Containment::exact(dstate & (1u128 << ctx.d.len()) != 0));
     }
-    match a[i] {
+    // For `**/`, the first position can skip the pair. The second can loop
+    // over any byte but must consume a slash to exit. Once the loop starts
+    // there is no way back to the skip, so `**/x` cannot match `ax`.
+    let bit = 1u128 << i;
+    let first = match a[i] {
         PToken::Lit(c) => {
-            let ns = step_d(ctx.d, dstate, c, ctx.sep);
+            let ns = step_d(ctx.d, dstate, c, ctx.sep, ctx.d_dirs);
             incl(a, i + 1, ns, ctx)
         }
-        // A single non-`/` char: advance past `?`, requiring every representative.
-        PToken::Ques => all_reps(a, i + 1, dstate, RepSet::NonSeparator, ctx),
-        // Star ends now (advance), or consumes one non-`/` char and stays at `i`.
-        PToken::Star => {
-            incl(a, i + 1, dstate, ctx) && all_reps(a, i, dstate, RepSet::NonSeparator, ctx)
-        }
-        // `**` ends now, or consumes any char (separators included) and stays.
-        PToken::DStar => incl(a, i + 1, dstate, ctx) && all_reps(a, i, dstate, RepSet::All, ctx),
+        PToken::Ques => return all_reps(a, i + 1, dstate, ctx.reps_nonsep, ctx),
+        PToken::Star | PToken::DStar => incl(a, i + 1, dstate, ctx),
+    }?;
+    if first != Proven {
+        return Ok(first);
+    }
+    match a[i] {
+        PToken::Star => all_reps(a, i, dstate, ctx.reps_nonsep, ctx),
+        PToken::DStar if ctx.a_dirs & bit != 0 => incl(a, i + 2, dstate, ctx),
+        PToken::DStar => all_reps(a, i, dstate, ctx.reps_all, ctx),
+        PToken::Lit(_) if (ctx.a_dirs << 1) & bit != 0 => all_reps(a, i, dstate, ctx.reps_all, ctx),
+        _ => Ok(Proven),
     }
 }
 
 /// Require containment for every representative character, stepping `d` on each
 /// and continuing `a` from `next_i` (the caller passes `i` to stay on a spanning
 /// wildcard, or `i + 1` to advance past a single-character one).
-#[derive(Clone, Copy)]
-enum RepSet {
-    NonSeparator,
-    All,
-}
-
-fn all_reps(a: &[PToken], next_i: usize, dstate: u128, reps: RepSet, ctx: &mut InclCtx) -> bool {
-    let len = match reps {
-        RepSet::NonSeparator => ctx.reps_nonsep.len(),
-        RepSet::All => ctx.reps_all.len(),
-    };
-    (0..len).all(|index| {
-        // Copy the byte before recursively borrowing `ctx` mutably.
-        let ch = match reps {
-            RepSet::NonSeparator => ctx.reps_nonsep[index],
-            RepSet::All => ctx.reps_all[index],
-        };
-        let ns = step_d(ctx.d, dstate, ch, ctx.sep);
-        incl(a, next_i, ns, ctx)
-    })
+fn all_reps(
+    a: &[PToken],
+    next_i: usize,
+    dstate: u128,
+    reps: &[u8],
+    ctx: &mut InclCtx,
+) -> ProofResult {
+    for &ch in reps {
+        let ns = step_d(ctx.d, dstate, ch, ctx.sep, ctx.d_dirs);
+        let result = incl(a, next_i, ns, ctx)?;
+        if result != Containment::Proven {
+            return Ok(result);
+        }
+    }
+    Ok(Containment::Proven)
 }
 
 /// Distinct literal bytes appearing in `d`.
@@ -1041,53 +1203,21 @@ fn fresh_byte(lits: &[u8], sep: u8) -> Option<u8> {
 
 /// Epsilon-closure of a `d` state: nullable tokens (`*`, `**`) let a live position
 /// advance without consuming a character.
-fn closure_d(d: &[PToken], mut bits: u128) -> u128 {
-    loop {
-        let mut nb = bits;
-        for (j, tok) in d.iter().enumerate() {
-            if bits & (1u128 << j) != 0 && matches!(tok, PToken::Star | PToken::DStar) {
-                nb |= 1u128 << (j + 1);
-            }
-        }
-        if nb == bits {
-            return bits;
-        }
-        bits = nb;
+fn closure_d(d: &[PToken], mut bits: u128, dirs: u128) -> u128 {
+    if dirs == 0 {
+        epsilon_closure_bits(&mut bits, d);
+    } else {
+        path_epsilon_closure_bits(&mut bits, 0, d);
     }
+    bits
 }
 
-/// Transition of a (closed) `d` state on one concrete character. `sep_byte` is the
-/// token separator (`/` for paths, space for Bash): a non-spanning `*` stays live
-/// on any character that does not end a token (see [`ends_token`]).
-fn step_d(d: &[PToken], bits: u128, ch: u8, sep_byte: u8) -> u128 {
-    let sep = ends_token(ch, sep_byte);
-    let mut nb = 0u128;
-    for (j, tok) in d.iter().enumerate() {
-        if bits & (1u128 << j) == 0 {
-            continue;
-        }
-        match *tok {
-            PToken::Lit(c) => {
-                if ch == c {
-                    nb |= 1u128 << (j + 1);
-                }
-            }
-            PToken::Ques => {
-                if !sep {
-                    nb |= 1u128 << (j + 1);
-                }
-            }
-            PToken::Star => {
-                if !sep {
-                    nb |= 1u128 << j; // stay inside the star; ending is a closure move
-                }
-            }
-            PToken::DStar => {
-                nb |= 1u128 << j; // spans any character, separators included
-            }
-        }
-    }
-    closure_d(d, nb)
+/// As in `incl`, the slash position holds the loop for a consumed `**/`.
+/// Only a fresh entry into the first position can skip the whole pair.
+fn step_d(d: &[PToken], bits: u128, ch: u8, sep: u8, dirs: u128) -> u128 {
+    let loops = bits & (dirs << 1);
+    let next = step_bits(d, bits & !dirs, ch, sep);
+    closure_d(d, next | loops, dirs)
 }
 
 /// Anchored, full-string glob match with `/`-aware wildcards (§6.5). Stackless
@@ -1250,55 +1380,64 @@ fn path_epsilon_closure(states: &mut [bool], looped: &[bool], toks: &[PToken]) {
 mod subset_tests {
     use super::*;
     use crate::types::Family;
+    use Containment::*;
 
     fn m(family: Family, spec: &str) -> Matcher {
         compile(family, spec).unwrap().0
     }
 
-    fn path_subset(a: &str, d: &str) -> bool {
-        matcher_subset(&m(Family::Path, a), &m(Family::Path, d))
+    fn subset(a: &Matcher, d: &Matcher) -> Containment {
+        matcher_subset(a, d, &mut ContainmentBudget::new()).unwrap()
+    }
+
+    fn path_proof(a: &[PToken], d: &[PToken], limit: usize) -> Containment {
+        tokens_subset_with_budget(a, d, Family::Path, limit, &mut ContainmentBudget::new()).unwrap()
+    }
+
+    fn path_subset(a: &str, d: &str) -> Containment {
+        subset(&m(Family::Path, a), &m(Family::Path, d))
     }
 
     #[test]
     fn literal_is_subset_of_covering_glob() {
-        assert!(path_subset("/etc/passwd", "/etc/**"));
-        assert!(path_subset("/etc/passwd", "/etc/*"));
-        assert!(path_subset("/a/b/c", "/**/c"));
+        assert_eq!(path_subset("/etc/passwd", "/etc/**"), Proven);
+        assert_eq!(path_subset("/etc/passwd", "/etc/*"), Proven);
+        assert_eq!(path_subset("/a/b/c", "/**/c"), Proven);
     }
 
     #[test]
     fn overlapping_but_uncontained_globs_are_not_subsets() {
         // The `/etc/passwd` case: neither refines the other.
-        assert!(!path_subset("/**/passwd", "/etc/**"));
+        assert_eq!(path_subset("/**/passwd", "/etc/**"), Disproven);
         // Incomparable: `*.conf` vs `secret*`.
-        assert!(!path_subset("/etc/*.conf", "/etc/secret*"));
-        assert!(!path_subset("/etc/secret*", "/etc/*.conf"));
+        assert_eq!(path_subset("/etc/*.conf", "/etc/secret*"), Disproven);
+        assert_eq!(path_subset("/etc/secret*", "/etc/*.conf"), Disproven);
     }
 
     #[test]
     fn star_and_dstar_separator_semantics() {
         // `*` stays within one segment, so it is contained in `**`.
-        assert!(path_subset("/a/*", "/a/**"));
+        assert_eq!(path_subset("/a/*", "/a/**"), Proven);
         // `**` crosses separators, so it is not contained in a single-segment `*`.
-        assert!(!path_subset("/a/**", "/a/*"));
+        assert_eq!(path_subset("/a/**", "/a/*"), Disproven);
         // `**` matches everything.
-        assert!(path_subset("/etc/passwd", "**"));
+        assert_eq!(path_subset("/etc/passwd", "**"), Proven);
     }
 
     #[test]
     fn equal_patterns_are_mutual_subsets() {
         // Used by the engine's strict-carve-out test: equal match-sets are subsets
         // both ways, so an identical allow never carves out a deny.
-        assert!(path_subset("/etc/**", "/etc/**"));
+        assert_eq!(path_subset("/etc/**", "/etc/**"), Proven);
     }
 
     #[test]
     fn bash_glob_is_subset_of_prefix() {
         let a = m(Family::Bash, "aws * describe-*");
         let d = m(Family::Bash, "aws:*");
-        assert!(matcher_subset(&a, &d));
+        assert_eq!(subset(&a, &d), Proven);
         // The prefix is not a subset of the narrower glob.
-        assert!(!matcher_subset(&d, &a));
+        assert_eq!(subset(&d, &a), Disproven);
     }
 
     #[test]
@@ -1309,9 +1448,9 @@ mod subset_tests {
         let narrow = m(Family::Bash, "aws s3\trm describe-x");
         let slot = m(Family::Bash, "aws * describe-*");
         assert!(!slot.matches("aws s3\trm describe-x"));
-        assert!(!matcher_subset(&narrow, &slot));
+        assert_eq!(subset(&narrow, &slot), Disproven);
         // A narrow `*` that cannot cross a tab still sits inside a `**`.
-        assert!(matcher_subset(&slot, &m(Family::Bash, "aws *")));
+        assert_eq!(subset(&slot, &m(Family::Bash, "aws *")), Proven);
     }
 
     #[test]
@@ -1333,24 +1472,126 @@ mod subset_tests {
     }
 
     #[test]
-    fn exhausted_alphabet_keeps_the_deny() {
-        // With no fresh representative, containment is unprovable and the subset
-        // test answers `false`, which leaves the deny standing (§6.3).
-        let a = [PToken::Star];
-        let d: Vec<PToken> = (0u8..=255)
-            .filter(|&b| b != b'/')
-            .map(PToken::Lit)
-            .collect();
-        assert!(!tokens_subset(&a, &d, b'/'));
+    fn proof_limits_are_inconclusive_in_both_directions() {
+        let long = [PToken::Lit(b'x'); 127];
+        let star = [PToken::Star];
+        assert_eq!(path_proof(&long, &star, MAX_PROOF_STATES), Unknown);
+        assert_eq!(path_proof(&star, &long, MAX_PROOF_STATES), Unknown);
+        // Reaching the accepting state takes a second visit.
+        assert_eq!(path_proof(&star, &star, 1), Unknown);
+        assert_eq!(path_proof(&star, &star, 2), Proven);
+    }
+
+    #[test]
+    fn the_directory_recheck_shares_the_proof_budget() {
+        let a = PathMatcher::compile("**/x");
+        let d = PathMatcher::compile("**");
+        // Four positions suffice for the required-slash pass alone.
+        assert_eq!(path_proof(&a.0, &d.0, 4), Unknown);
+        assert_eq!(path_proof(&a.0, &d.0, 8), Proven);
+    }
+
+    #[test]
+    fn identical_rules_cost_one_attempt_and_strictness_charges_both_directions() {
+        use crate::rules::RuleSet;
+        let rules =
+            RuleSet::load_str(r#"{"allow":["Read(/x/*)"],"deny":["Read(/x/*)","Read(/x/**)"]}"#)
+                .unwrap();
+        let [candidate, identical, broad] = rules.rules.as_slice() else {
+            unreachable!()
+        };
+        let mut work = ContainmentBudget(1);
+        assert_eq!(
+            rules.is_strict_carve_out(candidate, identical, &mut work),
+            Ok(false)
+        );
+        assert_eq!(work.0, 0);
+
+        // One pair, three visits for * inside ** and four in reverse
+        // (including the dead state on the separator).
+        let mut work = ContainmentBudget(8);
+        assert_eq!(
+            rules.is_strict_carve_out(candidate, broad, &mut work),
+            Ok(true)
+        );
+        assert_eq!(work.0, 0);
+        assert_eq!(
+            rules.is_strict_carve_out(candidate, broad, &mut ContainmentBudget(7)),
+            Err(())
+        );
+    }
+
+    #[test]
+    fn a_rejected_witness_still_charges_for_each_transition() {
+        let a = m(Family::Path, "aaab*");
+        let d = m(Family::Path, "*b?");
+        // Both match aaabx, but the shortest witness aaab fails the deny.
+        assert_eq!(
+            matcher_subset(&a, &d, &mut ContainmentBudget(4)),
+            Ok(Disproven)
+        );
+        assert_eq!(matcher_subset(&a, &d, &mut ContainmentBudget(3)), Err(()));
+    }
+
+    #[test]
+    fn directory_recheck_exhaustion_aborts_the_decision() {
+        let a = m(Family::Path, "**/x");
+        let d = m(Family::Path, "**");
+        // Two witness bytes, six visits on the first pass, seven on recheck.
+        let mut work = ContainmentBudget(15);
+        assert_eq!(matcher_subset(&a, &d, &mut work), Ok(Proven));
+        assert_eq!(work.0, 0);
+        assert_eq!(matcher_subset(&a, &d, &mut ContainmentBudget(14)), Err(()));
+    }
+
+    #[test]
+    fn optional_slashes_cannot_supply_a_spurious_counterexample() {
+        assert_eq!(path_subset("/b", "/**/b"), Unknown);
+        assert_eq!(path_subset("**/**/x", "**/x"), Proven);
+        assert_eq!(path_subset("**/x", "**/**/x"), Unknown);
+        // After consuming a non-slash the skip is no longer available.
+        assert_eq!(path_subset("ax", "**/x"), Disproven);
+        assert_eq!(path_subset("**x", "**/x"), Disproven);
+    }
+
+    #[test]
+    fn a_prefix_approximation_cannot_supply_a_spurious_counterexample() {
+        // A prefix contains a literal star. Its spanning approximation also
+        // admits "aws a b describe", which falls outside the glob's single slot.
+        let prefix = m(Family::Bash, "aws * describe:*");
+        let glob = m(Family::Bash, "aws * describe*");
+        assert_eq!(subset(&prefix, &glob), Unknown);
     }
 
     #[test]
     fn anything_is_subset_of_bare_only_universal_covers_bare() {
         let narrow = m(Family::Path, "/etc/passwd");
-        assert!(matcher_subset(&narrow, &Matcher::Bare));
+        assert_eq!(subset(&narrow, &Matcher::Bare), Proven);
         // A bare allow refines only a universal deny, not a narrow one.
-        assert!(!matcher_subset(&Matcher::Bare, &narrow));
-        assert!(matcher_subset(&Matcher::Bare, &m(Family::Path, "**")));
+        assert_eq!(subset(&Matcher::Bare, &narrow), Disproven);
+        assert_eq!(subset(&Matcher::Bare, &m(Family::Path, "**")), Proven);
+    }
+
+    #[test]
+    fn universal_paths_need_both_directory_and_final_segment_coverage() {
+        for spec in ["**", "***", "**/*", "**/**", "**/**/*", "****/"] {
+            assert!(is_universal(&m(Family::Path, spec)), "{spec}");
+        }
+        for spec in [
+            "*", "**/", "**/**/", "***/x", "***/*", "/**", "**/*?", "**/*x",
+        ] {
+            assert!(!is_universal(&m(Family::Path, spec)), "{spec}");
+        }
+    }
+
+    #[test]
+    fn universal_generic_globs_need_at_least_one_star_and_no_literals() {
+        for spec in ["*", "**", "domain:***"] {
+            assert!(is_universal(&m(Family::Generic, spec)), "{spec}");
+        }
+        for spec in ["domain:", "a**", "domain:**.example"] {
+            assert!(!is_universal(&m(Family::Generic, spec)), "{spec}");
+        }
     }
 }
 
@@ -1371,7 +1612,28 @@ mod glob_engine_tests {
         ("**", &["", "/", "/a/b/c", "x"]),
         ("/**/*.rs", &["/a.rs", "/a/b.rs", "/a/b/c.rs", "/a.rsx"]),
         ("/a/**/**/b", &["/a/b", "/a/x/b", "/a/x/y/z/b"]),
+        ("**/x", &["x", "ax", "/x", "a/x", "a/b/x", "a/b/ax"]),
     ];
+
+    #[test]
+    fn containment_transitions_agree_with_the_path_matcher() {
+        for (spec, texts) in CASES {
+            let pat = PathMatcher::compile(spec).0;
+            let dirs = optional_dirs(&pat, Family::Path);
+            for text in *texts {
+                let mut state = closure_d(&pat, 1, dirs);
+                for ch in text.bytes() {
+                    state = step_d(&pat, state, ch, b'/', dirs);
+                }
+                let accepted = state & (1u128 << pat.len()) != 0;
+                assert_eq!(
+                    accepted,
+                    path_match_vec(&pat, text.as_bytes()),
+                    "{spec} vs {text}"
+                );
+            }
+        }
+    }
 
     #[test]
     fn the_bitset_and_vec_engines_agree_on_every_case() {

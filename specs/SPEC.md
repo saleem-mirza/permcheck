@@ -91,6 +91,7 @@ Invoked as `permcheck --hook --rules <path>`. Wired into Claude Code
   deny: ls | frobnicate (statement 2 of 2: "frobnicate" no rule matched, defaultMode=deny)
   deny: command sudo whoami (wrapper stage "sudo whoami" matched Bash(sudo:*))
   deny: cat .env (reaches denied path ".env" via Read(//**/.env))
+  deny: /etc/secret.conf (blocked by a safety limit)
   ask: figlet hello (no rule matched, defaultMode=ask)
   allow: ls -la
   ```
@@ -349,6 +350,12 @@ rules.
    a narrower selector first, then higher payload specificity, then
    higher tier (`ask` over `allow`), then the first rule in file order for a
    stable, deterministic decision.
+
+For each matching deny, try the highest-ranked allow/ask from step 3 first.
+If it fails, try the other matching candidates once each in their original
+order (allows, then asks) until one proves a strict subset or the decision
+limit is reached (§9.1). Different denies may need different exceptions.
+The exception that establishes containment need not win step 3.
 
 The subset test is **sound but conservative**: it reports a carve-out only when
 containment is proven, and otherwise keeps the deny, so an unprovable case fails
@@ -769,6 +776,21 @@ decomposes it and takes the **most restrictive** verdict.
 - Work that grows faster than the input is capped the same way, since a hook that
   takes seconds to answer is a hook an operator turns off: wrapper peel stages are
   bounded at 32 per unit and a unit past the bound is denied (§8 step 2).
+- Matching has a limit of 2,000,000 work units per match and 20,000,000
+  across a decision. Containment has a separate allowance of 250,000 units
+  across all matching denies, Bash statements, wrapper stages and escalation
+  forms. Each candidate/deny comparison costs one unit, even for identical
+  rules. Each proof visit costs one more, including cycles, dead states and
+  optional-directory rechecks in either direction. The preliminary check
+  of the shortest matching string costs one unit per byte fed to the
+  automaton. Bash reserves the full prefix length when it needs to recheck
+  a bare command. Spending the last unit is valid. Needing another unit
+  denies the whole call with `blocked by a safety limit`, even when the
+  default is also deny.
+- A single token-based subset proof accepts patterns of at most 126 tokens
+  and explores at most 100,000 new states across its passes. Hitting a local
+  proof limit leaves that candidate inconclusive. Other candidates can still
+  establish a strict exception within the remaining decision allowance.
 - Unreadable/invalid rules file, unparseable stdin, or a missing/empty tool name
   → `deny` (hook) or exit `3` (CLI, config errors only). An unrecognized
   non-empty tool name routes to Generic and is not an error (§5).

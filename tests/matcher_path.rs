@@ -23,6 +23,28 @@ fn double_star_crosses_separators() {
 }
 
 #[test]
+fn only_a_double_star_immediately_before_a_slash_can_skip_it() {
+    let optional = m("**/x");
+    let required = m("***/x");
+    assert!(optional.matches("x"));
+    assert!(!required.matches("x"));
+    assert!(optional.matches("a/x"));
+    assert!(required.matches("a/x"));
+}
+
+#[test]
+fn universal_path_spellings_match_empty_and_nested_paths() {
+    for pattern in ["**", "***", "****", "**/*", "**/**"] {
+        let matcher = m(pattern);
+        for path in ["", "x", "/", "a/", "a/b", "/a/b/c"] {
+            assert!(matcher.matches(path), "{pattern:?} missed {path:?}");
+        }
+    }
+    assert!(!m("*").matches("a/b"));
+    assert!(!m("**/").matches("x"));
+}
+
+#[test]
 fn question_matches_single_non_separator() {
     let matcher = m("/a?c");
     assert!(matcher.matches("/abc"));
@@ -36,6 +58,10 @@ fn root_marker_strips_one_slash() {
     let matcher = m("//**/.env");
     assert!(matcher.matches("/etc/.env"));
     assert!(!matcher.matches("etc/.env"));
+    assert!(m("//").matches("/"));
+    let triple = m("///share");
+    assert!(triple.matches("//share"));
+    assert!(!triple.matches("/share"));
 }
 
 #[test]

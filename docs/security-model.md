@@ -95,6 +95,18 @@ Use the absolute form when you need one exact directory. Use the relative form w
 
 Policy files are limited to 1 MiB, 4,096 rules, and 1,024 bytes per rule.
 
-Runtime payloads are limited to 32,768 bytes. A Bash command is limited to 1,024 split units. One glob match is limited to two million text/pattern state visits.
+Runtime payloads are limited to 32,768 bytes. A Bash command is limited to
+1,024 split units. One glob match is limited to two million text/pattern
+state visits. Matching across a decision is limited to 20 million work units.
+
+Checking exceptions to deny rules has a separate limit of 250,000 units per
+call. The engine counts each candidate/deny comparison, proof visit and
+byte of witness matching in either direction. Bash statements and wrapper
+stages share this allowance. A single proof can explore up to 100,000 new
+states. If a proof is inconclusive, the engine can still try another
+exception. A call that needs more than 250,000 units returns `deny` with
+`blocked by a safety limit`.
+Policies with many overlapping rules can reach this limit even when an
+exception would otherwise apply. Removing duplicate rules reduces that work.
 
 Exceeding a policy bound is a load error. Exceeding a runtime bound returns `deny`.

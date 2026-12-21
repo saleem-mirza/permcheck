@@ -1,5 +1,154 @@
 # Benchmarks
 
+## Compare two builds
+
+Run from the repository root. Save the executable, wrapper and hook command
+together before editing. Keep the same shell so `$baseline` stays set.
+
+```sh
+cargo build --release --locked
+baseline=$(mktemp -d)
+cp target/release/permcheck "$baseline/permcheck"
+cp plugin/hooks/permcheck-hook.sh "$baseline/wrapper.sh"
+cp plugin/hooks/hooks.json "$baseline/hooks.json"
+```
+
+Run this comparison once before editing to estimate noise between identical
+builds. Repeat it after editing.
+
+```sh
+cargo build --release --locked
+python3 scripts/permcheck_harness.py bench --bin target/release/permcheck \
+  --wrapper --baseline-bin "$baseline/permcheck" --baseline-wrapper "$baseline/wrapper.sh" \
+  --baseline-hooks "$baseline/hooks.json" --case "bash git status" -n 200 --warmup 10
+```
+
+Omit `--case` to check all 20 events.
+
+| Question | Options to use with `bench --bin target/release/permcheck` |
+| --- | --- |
+| How much does the plugin add? | `--wrapper` |
+| Did the engine change? | `--baseline-bin "$baseline/permcheck"` for direct calls. Add `--wrapper "$baseline/wrapper.sh" --hooks "$baseline/hooks.json"` to hold the launcher fixed on both builds. |
+| Did the launcher change? | `--wrapper --baseline-wrapper "$baseline/wrapper.sh" --baseline-hooks "$baseline/hooks.json"` uses one binary for both launchers. |
+
+The harness stages each plugin in a temporary directory with the selected
+policy and clears local policy overrides. It runs the single `PreToolUse`
+command in `hooks.json` through `sh -c` (Git Bash on Windows). This includes the shell startup cost
+and excludes Claude Code itself. Saving only the script would pair it with
+the current hook command, which can change how the script runs.
+
+Each round launches every target once in a seeded, shuffled order with the
+same event bytes. Timing covers process creation, pipe I/O and exit. Warmups
+and samples must return exit 0, the expected decision and a reason for that
+payload. The full reason must agree across calls. Custom policies must agree
+with the selected cases. The p95 is the nearest-rank percentile. Timed calls
+exclude warmups and any first-use work performed during them.
+
+Keep the output with each run. It records the platform, local toolchain,
+shell and event shape, plus byte counts and SHA-256 prefixes for the measured
+files. Record the compiler for a saved build separately if it differs. Run
+`cargo build --release --locked` again after `cargo bench` before timing the
+release executable, since Cargo can replace the binary at the same path.
+
+Measure parsing and evaluation separately with Criterion.
+
+```sh
+cargo bench --locked --bench evaluate -- 'load/|workloads/|bash/ask_git_status'
+```
+
+The `workloads` group checks each verdict before timing. It covers a late
+literal exception, a lower-ranked exception, identical rules, an uncarved
+deny, an exact tool inside a wildcard selector, a long Bash command and a
+2,048-rule scan. Only the `load` group times policy parsing and compilation.
+
+To isolate overlapping rules, run the following cases.
+
+```sh
+cargo bench --locked --bench evaluate -- 'workloads/(overlap_|identical_|containment_)'
+```
+
+The two `containment_` cases use 494 overlapping allow rules followed by a
+single ask exception. Each of 500 matching denies takes 495 comparisons,
+one byte of witness matching and four proof visits. The first case allows
+at exactly 250,000 units. The second adds a bare deny whose first comparison
+would cost unit 250,001. The benchmark checks the safety-limit reason before
+timing it. Both cases should take about the same time.
+
+For quick correctness checks, run `python3 -B scripts/test_permcheck_harness.py`
+and `cargo test --locked --bench evaluate`. With a release build,
+`python3 -B scripts/test_plugin_hook.py` checks the packaged hook command.
+CI exercises the reference and generated suites through the direct and staged hooks.
+Timing values never gate CI.
+
+### Test and benchmark generated policies
+
+Use `--suite complexity` to run 34 deterministic cases. The default suite
+continues to use the reference policy. Run both correctness and timing with
+one command from the repository root.
+
+```sh
+cargo build --release --locked
+python3 -B scripts/permcheck_harness.py all --suite complexity --bin target/release/permcheck \
+  --cross-check --wrapper -n 30 --warmup 3
+```
+
+Use `test` for hook correctness and optional CLI exit-code checks, or
+`bench` for timing alone. Add `--case overlap-lower-128` to isolate one
+case. The test table lists the case labels. Use `--baseline-bin` for
+interleaved comparisons on cases where both builds should agree. An older
+build that allows an over-budget call will fail validation.
+
+| Cases | What changes |
+| --- | --- |
+| `scan-*` | One to 4,096 literal rules, last match or complete miss |
+| `paths-*` | 512 recursive globs, shallow and deep matches and a near miss |
+| `selector-*`, `host-exception`, Bash commands | Exact and wildcard tools, URL host normalization, compound statements, wrappers and file-access checks |
+| `overlap-*`, `identical-128`, `two-denies` | 8, 32 or 128 repeated pairs, no exception, a late literal, a lower-ranked exception or different exceptions per deny |
+| `matcher-*`, `containment-*`, `bash-shared-limit`, `witness-*` | Work at and beyond the limits, including shared statement costs and long preliminary checks |
+
+The harness generates policy files in a temporary directory and stages
+each plugin build once. It replaces only the rules between cases, outside
+the timer. Every warmup and timed call must match the expected decision
+and full reason. Each measurement includes starting a process and loading
+the policy. Compare each case separately because the safety-limit cases
+are deliberately much more expensive than ordinary calls.
+
+Two local runs on macOS ARM64 with Rust 1.100.1 used the step 5 release
+build, 30 calls per target and three warmups per case. These medians give
+a reference for this machine. CI checks the decisions without a time cutoff.
+
+| Case | Expected | Direct hook, ms | Staged plugin, ms |
+| --- | --- | ---: | ---: |
+| `scan-1` | allow | 3.37 / 3.29 | 7.05 / 6.68 |
+| `scan-4096` | allow | 4.73 / 4.63 | 8.16 / 8.09 |
+| `paths-deep` | deny by rule | 3.76 / 3.73 | 7.29 / 7.10 |
+| `overlap-last-128` | allow | 3.58 / 3.58 | 6.99 / 7.06 |
+| `overlap-lower-128` | allow | 4.31 / 4.33 | 7.89 / 7.90 |
+| `containment-at-limit` | allow | 15.58 / 15.62 | 19.22 / 19.30 |
+| `containment-over-limit` | safety denial | 15.67 / 15.58 | 19.29 / 18.97 |
+| `witness-over-limit` | safety denial | 60.41 / 60.12 | 64.25 / 64.09 |
+
+### Reproduce the step 2 engine comparison
+
+Use the current harness with two archived revisions. Both builds use the
+launcher from `ba50793` so the comparison isolates engine changes and leaves
+the working tree in place.
+
+```sh
+pair=$(mktemp -d)
+for rev in 1873489 ba50793; do
+  mkdir "$pair/$rev"
+  git archive "$rev" Cargo.toml Cargo.lock src benches rules plugin/hooks | tar -x -C "$pair/$rev"
+  cargo build --release --locked --manifest-path "$pair/$rev/Cargo.toml"
+done
+python3 scripts/permcheck_harness.py bench --case "bash git status" -n 200 --warmup 10 \
+  --baseline-bin "$pair/1873489/target/release/permcheck" --bin "$pair/ba50793/target/release/permcheck" \
+  --rules "$pair/ba50793/rules/permcheck.json" --wrapper "$pair/ba50793/plugin/hooks/permcheck-hook.sh" \
+  --hooks "$pair/ba50793/plugin/hooks/hooks.json"
+```
+
+## Historical reference measurements
+
 Measured on 2026-08-12 (re-run after the live-state NFA change) with `cargo bench` (Criterion) against
 `rules/permcheck.json`, the canonical reference rule set, on a **MacBook Pro
 (Apple M3 Max)**, macOS 26.5.2, release profile (`opt-level=z`, LTO, `strip`).

@@ -2,9 +2,9 @@
 //! **load**, never at decision time: [`load`] returns a fully valid [`RuleSet`] or
 //! a [`LoadError`] the caller turns into `deny` (hook) or exit 3 (CLI).
 
-use crate::matcher::{self, Matcher};
+use crate::matcher::{self, Containment, ContainmentBudget, Matcher};
 use crate::types::{Family, Tier};
-use serde_json::{Map, Value};
+use serde_json::Value;
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::fmt;
@@ -79,28 +79,35 @@ pub struct CompiledRule {
     pub tier: Tier,
     pub order_index: usize,
     pub source: String,
-    selector: ToolSelector,
     tool_specificity: u32,
+}
+
+impl CompiledRule {
+    fn selector(&self) -> ToolSelector<'_> {
+        ToolSelector::from_tool(&self.tool)
+    }
 }
 
 /// The deliberately narrow tool-name glob grammar: exact names, a terminal `*`
 /// prefix selector, or `*` itself. Wildcard selectors are bare rules, so one
 /// payload matcher can never straddle several tool families.
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum ToolSelector {
-    Exact(String),
-    Prefix(String),
+#[derive(Clone, Copy)]
+enum ToolSelector<'a> {
+    Exact(&'a [u8]),
+    Prefix(&'a [u8]),
 }
 
-impl ToolSelector {
-    fn matches(&self, tool: &str) -> bool {
-        match self {
-            Self::Exact(exact) => tool == exact,
-            Self::Prefix(prefix) => tool.starts_with(prefix),
+impl<'a> ToolSelector<'a> {
+    /// `parse_rule` validates ASCII tool names. A lone `*` has an empty
+    /// prefix and matches every tool.
+    fn from_tool(tool: &'a str) -> Self {
+        match tool.as_bytes() {
+            [prefix @ .., b'*'] => Self::Prefix(prefix),
+            exact => Self::Exact(exact),
         }
     }
 
-    fn is_subset_of(&self, other: &Self) -> bool {
+    fn is_subset_of(self, other: Self) -> bool {
         match (self, other) {
             (Self::Exact(a), Self::Exact(b)) => a == b,
             (Self::Exact(a), Self::Prefix(b)) => a.starts_with(b),
@@ -109,7 +116,7 @@ impl ToolSelector {
         }
     }
 
-    fn specificity(&self) -> u32 {
+    fn specificity(self) -> u32 {
         match self {
             Self::Exact(name) => matcher::EXACT_MATCH_BONUS + name.len() as u32,
             Self::Prefix(prefix) => prefix.len() as u32,
@@ -148,30 +155,56 @@ impl RuleSet {
     /// `order_index`.
     pub(crate) fn matching_rule_indices(&self, tool: &str) -> Cow<'_, [usize]> {
         let exact = self.index.get(tool).map(Vec::as_slice).unwrap_or(&[]);
-        if self.wildcard_indices.is_empty()
-            || !self
-                .wildcard_indices
-                .iter()
-                .any(|&idx| self.rules[idx].selector.matches(tool))
-        {
+        let matches_prefix = |&idx: &usize| {
+            matches!(
+                self.rules[idx].selector(),
+                ToolSelector::Prefix(prefix) if tool.as_bytes().starts_with(prefix)
+            )
+        };
+        if self.wildcard_indices.is_empty() || !self.wildcard_indices.iter().any(matches_prefix) {
             return Cow::Borrowed(exact);
         }
         let mut out = Vec::with_capacity(exact.len() + self.wildcard_indices.len());
         out.extend_from_slice(exact);
-        out.extend(
-            self.wildcard_indices
-                .iter()
-                .copied()
-                .filter(|&idx| self.rules[idx].selector.matches(tool)),
-        );
+        out.extend(self.wildcard_indices.iter().copied().filter(matches_prefix));
         out.sort_unstable();
         Cow::Owned(out)
     }
 
     /// Rule-language containment includes both the tool selector and payload
     /// matcher, so exact-tool exceptions can refine broader selectors safely.
-    pub(crate) fn is_strict_carve_out(&self, narrow: &CompiledRule, broad: &CompiledRule) -> bool {
-        rule_subset(narrow, broad) && !rule_subset(broad, narrow)
+    pub(crate) fn is_strict_carve_out(
+        &self,
+        narrow: &CompiledRule,
+        broad: &CompiledRule,
+        work: &mut ContainmentBudget,
+    ) -> Result<bool, ()> {
+        // Charge even fast rejections. Many cheap pairs can still add up.
+        work.charge(1)?;
+        if narrow.source == broad.source {
+            return Ok(false);
+        }
+        // Equal selectors need only the payload proofs. With distinct selectors
+        // check containment in each direction before testing the payload.
+        let same_tool = narrow.tool == broad.tool;
+        if same_tool {
+            if matcher::is_universal(&narrow.matcher) {
+                return Ok(false);
+            }
+        } else if !narrow.selector().is_subset_of(broad.selector()) {
+            return Ok(false);
+        }
+        if matcher::matcher_subset(&narrow.matcher, &broad.matcher, work)? != Containment::Proven {
+            return Ok(false);
+        }
+        if !same_tool && !broad.selector().is_subset_of(narrow.selector()) {
+            return Ok(true);
+        }
+        // An inconclusive reverse proof cannot establish strictness.
+        Ok(
+            matcher::matcher_subset(&broad.matcher, &narrow.matcher, work)?
+                == Containment::Disproven,
+        )
     }
 
     /// Author-time lint warnings that do not block loading, printed to stderr in
@@ -228,6 +261,11 @@ impl RuleSet {
         // containment test. 1000 asks inside 1000 denies took 7.7s and a million
         // identical lines before the cap.
         let carve_outs = out.len();
+        // Lint compares independent pairs. Each gets room for two full proofs.
+        let carves = |narrow: &CompiledRule, broad: &CompiledRule| {
+            self.is_strict_carve_out(narrow, broad, &mut ContainmentBudget::for_lint())
+                .unwrap_or(false)
+        };
         'pairs: for narrow in &self.rules {
             for broad in &self.rules {
                 if out.len() - carve_outs >= MAX_CARVE_OUT_WARNINGS {
@@ -237,10 +275,7 @@ impl RuleSet {
                     break 'pairs;
                 }
                 // An `ask` inside a `deny` downgrades a hard block to a prompt.
-                if narrow.tier == Tier::Ask
-                    && broad.tier == Tier::Deny
-                    && self.is_strict_carve_out(narrow, broad)
-                {
+                if narrow.tier == Tier::Ask && broad.tier == Tier::Deny && carves(narrow, broad) {
                     out.push(format!(
                         "ask rule `{}` is a subset of deny rule `{}`, so it carves out the deny: matching calls prompt instead of being blocked, and a prompt can be approved. Drop the ask, or narrow the deny, if the block was intended.",
                         narrow.source, broad.source,
@@ -251,7 +286,7 @@ impl RuleSet {
                 if narrow.tier == Tier::Allow
                     && broad.tier == Tier::Ask
                     && specificity_key(narrow) > specificity_key(broad)
-                    && self.is_strict_carve_out(narrow, broad)
+                    && carves(narrow, broad)
                 {
                     out.push(format!(
                         "allow rule `{}` is a subset of ask rule `{}` and outranks it on specificity, so matching calls are allowed without the prompt. Confirm the prompt was not meant to cover them.",
@@ -282,12 +317,12 @@ impl RuleSet {
                 text.len()
             )));
         }
-        let value: Value =
+        let mut value: Value =
             serde_json::from_str(text).map_err(|e| LoadError::Json(e.to_string()))?;
-        let obj = value.as_object().ok_or(LoadError::NotObject)?;
+        let obj = value.as_object_mut().ok_or(LoadError::NotObject)?;
 
-        let permissions: &Map<String, Value> = if let Some(p) = obj.get("permissions") {
-            p.as_object().ok_or(LoadError::NotObject)?
+        let permissions = if let Some(p) = obj.get_mut("permissions") {
+            p.as_object_mut().ok_or(LoadError::NotObject)?
         } else if obj.contains_key("allow") || obj.contains_key("ask") || obj.contains_key("deny") {
             obj
         } else {
@@ -304,10 +339,10 @@ impl RuleSet {
             ("ask", Tier::Ask),
             ("deny", Tier::Deny),
         ] {
-            let Some(entry) = permissions.get(key) else {
+            let Some(entry) = permissions.get_mut(key) else {
                 continue; // missing array is treated as empty
             };
-            let arr = entry.as_array().ok_or(LoadError::NotObject)?;
+            let arr = entry.as_array_mut().ok_or(LoadError::NotObject)?;
             rules.reserve(arr.len().min(MAX_RULES.saturating_sub(rules.len())));
             for item in arr {
                 if rules.len() >= MAX_RULES {
@@ -315,24 +350,31 @@ impl RuleSet {
                         "more than {MAX_RULES} rules"
                     )));
                 }
-                let s = item.as_str().ok_or(LoadError::RuleNotString)?;
-                let (tool, selector, m, specificity) = parse_rule(s)?;
+                let Value::String(source) = item else {
+                    return Err(LoadError::RuleNotString);
+                };
+                let (tool, matcher, specificity) = parse_rule(source)?;
+                let selector = ToolSelector::from_tool(tool);
                 let order_index = rules.len();
-                match &selector {
-                    ToolSelector::Exact(exact) => {
-                        index.entry(exact.clone()).or_default().push(order_index);
+                match selector {
+                    ToolSelector::Exact(_) => {
+                        // Allocate an index key only for the first rule per tool.
+                        let indices = match index.get_mut(tool) {
+                            Some(indices) => indices,
+                            None => index.entry(tool.to_owned()).or_default(),
+                        };
+                        indices.push(order_index);
                     }
                     ToolSelector::Prefix(_) => wildcard_indices.push(order_index),
                 }
                 let tool_specificity = selector.specificity();
                 rules.push(CompiledRule {
-                    tool,
-                    matcher: m,
+                    tool: tool.to_owned(),
+                    matcher,
                     specificity,
                     tier,
                     order_index,
-                    source: s.to_string(),
-                    selector,
+                    source: std::mem::take(source),
                     tool_specificity,
                 });
             }
@@ -407,7 +449,7 @@ pub fn starter_rules() -> Value {
 }
 
 /// Parse one rule string into `(tool, matcher, specificity)` (§4).
-fn parse_rule(s: &str) -> Result<(String, ToolSelector, Matcher, u32), LoadError> {
+fn parse_rule(s: &str) -> Result<(&str, Matcher, u32), LoadError> {
     if s.len() > MAX_RULE_BYTES {
         return Err(LoadError::LimitExceeded(format!(
             "rule is {} bytes; maximum is {MAX_RULE_BYTES}: {s}",
@@ -416,12 +458,7 @@ fn parse_rule(s: &str) -> Result<(String, ToolSelector, Matcher, u32), LoadError
     }
     let bytes = s.as_bytes();
     if bytes == b"*" {
-        return Ok((
-            s.to_string(),
-            ToolSelector::Prefix(String::new()),
-            Matcher::Bare,
-            0,
-        ));
+        return Ok((s, Matcher::Bare, 0));
     }
     if bytes.is_empty() || !bytes[0].is_ascii_alphabetic() {
         return Err(LoadError::MalformedRule(s.to_string()));
@@ -438,18 +475,12 @@ fn parse_rule(s: &str) -> Result<(String, ToolSelector, Matcher, u32), LoadError
         if i + 1 != s.len() {
             return Err(LoadError::MalformedRule(s.to_string()));
         }
-        return Ok((
-            s.to_string(),
-            ToolSelector::Prefix(tool.to_string()),
-            Matcher::Bare,
-            0,
-        ));
+        return Ok((s, Matcher::Bare, 0));
     }
-    let selector = ToolSelector::Exact(tool.to_string());
 
     // Bare rule: the whole string is a valid tool name.
     if i == s.len() {
-        return Ok((tool.to_string(), selector, Matcher::Bare, 0));
+        return Ok((tool, Matcher::Bare, 0));
     }
 
     // Otherwise it must be `Tool(specifier)`.
@@ -464,11 +495,7 @@ fn parse_rule(s: &str) -> Result<(String, ToolSelector, Matcher, u32), LoadError
     let family = Family::from_tool(tool);
     let (m, specificity) =
         matcher::compile(family, spec).map_err(|_| LoadError::BadSpecifier(s.to_string()))?;
-    Ok((tool.to_string(), selector, m, specificity))
-}
-
-fn rule_subset(a: &CompiledRule, d: &CompiledRule) -> bool {
-    a.selector.is_subset_of(&d.selector) && matcher::matcher_subset(&a.matcher, &d.matcher)
+    Ok((tool, m, specificity))
 }
 
 pub(crate) fn selection_key(rule: &CompiledRule) -> (u32, u32, Tier, std::cmp::Reverse<usize>) {

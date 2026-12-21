@@ -1,6 +1,5 @@
-//! Criterion benchmarks for the hot path: load once, then evaluate many calls
-//! against the reference rule set, grouped by matcher family, plus the one-time
-//! load. Every case pins inputs and result with `black_box`.
+//! Criterion benchmarks for policy loading and evaluation. Evaluation cases
+//! reuse compiled rules and prebuilt inputs, including the synthetic workloads.
 
 use criterion::{Criterion, criterion_group, criterion_main};
 use permcheck::types::Tier;
@@ -26,11 +25,23 @@ fn bench_cases(c: &mut Criterion, group: &str, cwd: Option<&str>, cases: &[(&str
     g.finish();
 }
 
-/// One-time cost of loading + compiling the entire reference rule set.
+/// All rules use one tool, so an evaluation scans the full list.
+fn large_policy() -> String {
+    let allow: Vec<_> = (0..2048).map(|i| format!("WebSearch(topic-{i})")).collect();
+    json!({"allow": allow}).to_string()
+}
+
+/// Measure parsing and compilation separately from generating the JSON.
 fn bench_load(c: &mut Criterion) {
-    c.bench_function("load/reference_set", |b| {
-        b.iter(|| black_box(ruleset()));
-    });
+    let large = large_policy();
+    for (name, policy) in [
+        ("load/reference_set", RULES_JSON),
+        ("load/large_2048", &large),
+    ] {
+        c.bench_function(name, |b| {
+            b.iter(|| black_box(RuleSet::load_str(black_box(policy)).unwrap()));
+        });
+    }
 }
 
 /// Bash family: winner selection per unit, the file-access cross-check, wrapper
@@ -173,6 +184,127 @@ fn bench_generic(c: &mut Criterion) {
     );
 }
 
+/// Exercise strict containment, selector merging, long commands and full scans.
+/// Assert each expected decision once, outside the timed loop.
+fn bench_workloads(c: &mut Criterion) {
+    let mut group = c.benchmark_group("workloads");
+    let mut measure = |name: &str, rules: RuleSet, tool: &str, input: Value, expected: Tier| {
+        let run = || evaluate(black_box(&rules), tool, black_box(&input), Some("/repo"));
+        assert_eq!(run().tier, expected, "{name}");
+        group.bench_function(name, |b| b.iter(run));
+    };
+
+    // Only the final literal refines the deny. Each of the preceding globs
+    // overlaps the deny on this file without being contained in it.
+    let file = json!({"file_path": "/etc/secret.conf"});
+    for (name, expected) in [
+        ("overlap_deny", Tier::Deny),
+        ("overlap_last_allow", Tier::Allow),
+    ] {
+        let mut allow = vec!["Read(/etc/*.conf)"; 32];
+        if expected == Tier::Allow {
+            allow.push("Read(/etc/secret.conf)");
+        }
+        let policy = json!({
+            "defaultMode": "ask",
+            "allow": allow,
+            "deny": vec!["Read(/etc/secret*)"; 32]
+        });
+        measure(
+            name,
+            RuleSet::load_str(&policy.to_string()).unwrap(),
+            "Read",
+            file.clone(),
+            expected,
+        );
+    }
+
+    // Only the lower-ranked ask carves out the denies. The more specific
+    // allow wins after that proof, but cannot establish containment itself.
+    let policy = json!({
+        "defaultMode": "ask",
+        "allow": vec!["Read(/etc/sec*.conf)"; 32],
+        "ask": ["Read(/etc/secret.*)"],
+        "deny": vec!["Read(/etc/secret*)"; 32]
+    });
+    measure(
+        "overlap_lower_ranked_exception",
+        RuleSet::load_str(&policy.to_string()).unwrap(),
+        "Read",
+        file.clone(),
+        Tier::Allow,
+    );
+
+    let policy = json!({
+        "allow": vec!["Read(/etc/secret*)"; 128],
+        "deny": ["Read(/etc/secret*)"]
+    });
+    measure(
+        "identical_deny",
+        RuleSet::load_str(&policy.to_string()).unwrap(),
+        "Read",
+        file.clone(),
+        Tier::Deny,
+    );
+
+    // 495 pairs, one witness byte and four proof visits per deny. A bare deny
+    // would cost one more attempt, just beyond the decision's allowance.
+    for (name, expected) in [
+        ("containment_at_limit", Tier::Allow),
+        ("containment_exhausted", Tier::Deny),
+    ] {
+        let mut deny = vec!["Read(/etc/secret*)"; 500];
+        if expected == Tier::Deny {
+            deny.push("Read");
+        }
+        let policy = json!({
+            "allow": vec!["Read(/etc/sec*.conf)"; 494],
+            "ask": ["Read(/etc/secret.*)"],
+            "deny": deny
+        });
+        let rules = RuleSet::load_str(&policy.to_string()).unwrap();
+        if expected == Tier::Deny {
+            assert!(
+                evaluate(&rules, "Read", &file, None)
+                    .reason
+                    .contains("safety limit")
+            );
+        }
+        measure(name, rules, "Read", file.clone(), expected);
+    }
+
+    let selectors: Vec<_> = (0..128).map(|i| format!("mcp__team{i}__*")).collect();
+    let policy = json!({"defaultMode": "ask", "allow": ["mcp__team127__list"], "deny": selectors});
+    let rules = RuleSet::load_str(&policy.to_string()).unwrap();
+    let input = json!({"query": "items"});
+    // The exact allow would also win if the wildcard scan were skipped.
+    assert_eq!(
+        evaluate(&rules, "mcp__team127__delete", &input, None).tier,
+        Tier::Deny
+    );
+    measure(
+        "wildcard_selectors_128",
+        rules,
+        "mcp__team127__list",
+        input,
+        Tier::Allow,
+    );
+    measure(
+        "long_bash",
+        ruleset(),
+        "Bash",
+        json!({"command": format!("git status {}", "a".repeat(16_384))}),
+        Tier::Ask,
+    );
+    measure(
+        "large_last_match_2048",
+        RuleSet::load_str(&large_policy()).unwrap(),
+        "WebSearch",
+        json!({"query": "topic-2047"}),
+        Tier::Allow,
+    );
+}
+
 /// A policy whose individually legal worst-case misses approach or exhaust the
 /// complete decision's matcher-work budget. At 32,000 payload bytes, each
 /// 61-token pattern costs 1,952,000 states: ten fit under 20 million and eleven
@@ -215,6 +347,7 @@ criterion_group!(
     bench_bash,
     bench_path,
     bench_generic,
+    bench_workloads,
     bench_matcher_budget
 );
 criterion_main!(benches);

@@ -110,20 +110,19 @@ pub(super) fn identity_forms(cmd: &str) -> Forms<'_> {
     forms
 }
 
-/// A tier and the rule that set it, as an index into `rs.rules`. `None` when the
-/// tier came from the `defaultMode` fall-back or a §9.1 guard.
-pub(super) type Verdict = (Tier, Option<usize>);
+/// Keep a safety denial distinct even when the default tier is also deny.
+type Verdict<'a> = (Tier, engine::Clause<'a>);
 
 /// The verdict for a single unit against the Bash matchers, taking the rule set's
 /// `defaultMode` fall-back when nothing matches.
-pub(super) fn unit_tier(
-    rs: &RuleSet,
+pub(super) fn unit_tier<'a>(
+    rs: &'a RuleSet,
     forms: &Forms<'_>,
     cwd: Option<&str>,
     budget: &mut WorkBudget,
-) -> Verdict {
-    let mut verdict: Verdict = engine::decide_hit(rs, "Bash", forms.candidates(), budget)
-        .unwrap_or((rs.default_tier, None));
+) -> Verdict<'a> {
+    let mut verdict = engine::decide_hit(rs, "Bash", forms.candidates(), budget)
+        .unwrap_or((rs.default_tier, engine::Clause::FallBack(rs.default_tier)));
 
     // Escalation forms (§8 step 2) are each decided on their own and only ever
     // raise the verdict. They read the canonical spelling, so a quoted or padded
@@ -191,13 +190,18 @@ fn quoted_whitespace_form(cmd: &str) -> Option<String> {
 
 /// Decide one escalation candidate and fold it in, never lowering the verdict
 /// (§8 step 2). Returns false once `deny` is reached, so the caller stops. The
-/// rule is replaced only on a strict raise, keeping the cause that set the tier.
-fn raise(rs: &RuleSet, verdict: &mut Verdict, candidate: &str, budget: &mut WorkBudget) -> bool {
+/// clause is replaced only on a strict raise, keeping the cause that set the tier.
+fn raise<'a>(
+    rs: &'a RuleSet,
+    verdict: &mut Verdict<'a>,
+    candidate: &str,
+    budget: &mut WorkBudget,
+) -> bool {
     if verdict.0 != Tier::Deny
-        && let Some((tier, rule)) = engine::decide_hit(rs, "Bash", &[candidate], budget)
+        && let Some((tier, clause)) = engine::decide_hit(rs, "Bash", &[candidate], budget)
         && tier > verdict.0
     {
-        *verdict = (tier, rule);
+        *verdict = (tier, clause);
     }
     verdict.0 != Tier::Deny
 }

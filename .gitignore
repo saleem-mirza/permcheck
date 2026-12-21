@@ -4,6 +4,7 @@
 *.log
 .idea/
 .vscode/
+/docs/performance-plan.md
 
 # plugin: prebuilt binaries are produced by release CI, not committed from dev machines
 /plugin/bin/permcheck-*

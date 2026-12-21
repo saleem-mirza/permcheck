@@ -77,10 +77,15 @@ binary from `bin/` by OS/arch. Five binaries ship, matching the release matrix:
 | Linux (x64 / arm64, static musl) | `permcheck-linux-x64` · `permcheck-linux-arm64` |
 | Windows (x64; ARM runs it emulated) | `permcheck-windows-x64.exe` |
 
-`hooks/permcheck-hook.cmd` mirrors the wrapper for native `cmd.exe`. It is **not**
-wired by `hooks.json`, which runs the POSIX wrapper: on Windows that needs a `sh`
-on `PATH` (git-bash ships one). Point a hook at the `.cmd` yourself if you have no
-`sh`.
+`hooks.json` sources the wrapper in the [command hook shell](https://code.claude.com/docs/en/hooks#command-hook-fields).
+The wrapper uses Bash's built-in platform information when available and
+runs `uname -sm` once on other shells or unfamiliar builds. It then replaces
+the shell with the selected binary. The plugin directory can be read-only.
+Each invocation resolves the policy again.
+
+On Windows, the plugin requires Git Bash. The separate
+`hooks/permcheck-hook.cmd` is available for a manually configured native
+`cmd.exe` hook.
 
 If no binary matches the platform, the hook **fails open** (emits no decision, so
 Claude Code uses its normal permission flow) rather than blocking every call. To

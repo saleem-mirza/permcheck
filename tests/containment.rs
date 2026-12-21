@@ -4,8 +4,168 @@
 
 use permcheck::bash::decide_bash;
 use permcheck::engine::decide_payload;
+use permcheck::evaluate_payload;
 use permcheck::rules::RuleSet;
 use permcheck::types::Tier;
+use serde_json::json;
+
+// Both allow and ask can weaken a deny. An explicit ask fallback keeps a
+// missed deny from accidentally passing these tests via the default tier.
+fn assert_deny_holds(tool: &str, payload: &str, exception: &str, deny: &str) {
+    let decisions = ["allow", "ask"].map(|tier| {
+        let policy = json!({"defaultMode": "ask", (tier): [exception], "deny": [deny]});
+        let rs = RuleSet::load_str(&policy.to_string()).unwrap();
+        // A test of precedence needs a real overlap on the raw payload.
+        for rule in &rs.rules {
+            assert!(
+                rule.matcher.matches(payload),
+                "{} missed {payload:?}",
+                rule.source
+            );
+        }
+        evaluate_payload(&rs, tool, payload, None).tier
+    });
+    assert_eq!(
+        decisions,
+        [Tier::Deny, Tier::Deny],
+        "allow and ask for {exception} against {deny} on {payload:?}"
+    );
+}
+
+#[test]
+fn universal_generic_globs_cannot_refine_a_bare_deny() {
+    for rule in ["Demo(*)", "Demo(**)", "Demo(***)", "Demo(domain:**)"] {
+        assert_deny_holds("Demo", "a/b", rule, "Demo");
+    }
+}
+
+#[test]
+fn universal_path_globs_cannot_refine_a_bare_deny() {
+    for rule in ["Read(**)", "Read(***)", "Read(****)"] {
+        assert_deny_holds("Read", "a/b", rule, "Read");
+    }
+}
+
+#[test]
+fn optional_directories_and_a_final_star_cannot_refine_a_bare_deny() {
+    // **/ can consume everything through the last slash or disappear, and
+    // the final * can consume the whole last segment, including an empty one.
+    for path in ["x", "a/x", "/a/x", "a/"] {
+        assert_deny_holds("Read", path, "Read(**/*)", "Read");
+    }
+}
+
+#[test]
+fn optional_directories_and_a_final_star_cannot_refine_double_star() {
+    // Comparing two explicit globs takes a different path from a bare deny.
+    assert_deny_holds("Read", "a/x", "Read(**/*)", "Read(**)");
+}
+
+#[test]
+fn optional_directories_can_make_an_exception_incomparable_with_a_deny() {
+    // Both match a/x. Only **/x matches x, and only */** matches a/y.
+    // Requiring a slash in both patterns during the proof loses the first case.
+    assert_deny_holds("Read", "a/x", "Read(**/x)", "Read(*/**)");
+    assert_deny_holds("Read", "a/x", "Read(**/?)", "Read(*/**)");
+}
+
+#[test]
+fn extra_optional_directories_cannot_establish_strictness() {
+    // With required slashes the first rule looks narrower. Both actually
+    // match x under any number of directories, including none.
+    for path in ["x", "a/x", "a/b/x"] {
+        assert_deny_holds("Read", path, "Read(**/**/x)", "Read(**/x)");
+    }
+    let rs = RuleSet::load_str(r#"{"ask":["Read(**/**/x)"],"deny":["Read(**/x)"]}"#).unwrap();
+    assert!(rs.lint_warnings().is_empty());
+}
+
+#[test]
+fn shared_optional_directories_preserve_real_exceptions() {
+    for tier in [Tier::Allow, Tier::Ask] {
+        let policy = json!({
+            (tier.label()): ["Read(/src/**/x)", "Demo(**/x)"],
+            "deny": ["Read(/src/**/x*)", "Demo(*/*)"]
+        });
+        let rs = RuleSet::load_str(&policy.to_string()).unwrap();
+        for path in ["/src/x", "/src/a/b/x"] {
+            assert_eq!(decide_payload(&rs, "Read", path, None).tier, tier);
+        }
+        assert_eq!(
+            decide_payload(&rs, "Read", "/src/xy", None).tier,
+            Tier::Deny
+        );
+        // Generic globs always require the literal slash.
+        assert_eq!(decide_payload(&rs, "Demo", "a/x", None).tier, tier);
+    }
+}
+
+#[test]
+fn equivalent_spellings_do_not_override_a_deny() {
+    assert_deny_holds("Demo", "abc", "Demo(a**)", "Demo(a*)");
+    assert_deny_holds("Bash", "echo hello", "Bash(**)", "Bash");
+    assert_deny_holds("Read", "a/b", "Read(**)", "Read(***)");
+}
+
+#[test]
+fn single_segment_and_exact_tool_exceptions_still_refine_broader_denies() {
+    for tier in [Tier::Allow, Tier::Ask] {
+        let policy = json!({
+            (tier.label()): ["Read(*)", "Demo(**)"],
+            "deny": ["Read", "D*"]
+        });
+        let rs = RuleSet::load_str(&policy.to_string()).unwrap();
+        assert_eq!(decide_payload(&rs, "Read", "x", None).tier, tier);
+        assert_eq!(decide_payload(&rs, "Read", "a/x", None).tier, Tier::Deny);
+        // Every payload matches, but the tool selector itself is narrower.
+        assert_eq!(decide_payload(&rs, "Demo", "a/b", None).tier, tier);
+        assert_eq!(decide_payload(&rs, "DemoTwo", "a/b", None).tier, Tier::Deny);
+    }
+}
+
+#[test]
+fn a_narrower_tool_cannot_also_carve_an_equal_payload_deny() {
+    let rs =
+        RuleSet::load_str(r#"{"defaultMode":"ask","allow":["Demo(**)"],"deny":["D*","Demo"]}"#)
+            .unwrap();
+    let decision = decide_payload(&rs, "Demo", "abc", None);
+    assert_eq!(decision.tier, Tier::Deny);
+    assert_eq!(decision.reason, "deny: abc (matched Demo)");
+}
+
+#[test]
+fn an_exception_beyond_the_containment_proof_limit_keeps_the_deny() {
+    // Both matchers can run. The subset proof has a separate 126-token limit.
+    let within_limit = "x".repeat(126);
+    let policy = json!({"allow": [format!("Demo({within_limit})")], "deny": ["Demo(x*)"]});
+    let rs = RuleSet::load_str(&policy.to_string()).unwrap();
+    assert_eq!(
+        decide_payload(&rs, "Demo", &within_limit, None).tier,
+        Tier::Allow
+    );
+    let payload = "x".repeat(127);
+    assert_deny_holds("Demo", &payload, &format!("Demo({payload})"), "Demo(x*)");
+}
+
+#[test]
+fn an_inconclusive_reverse_proof_keeps_the_deny() {
+    // A literal fits its own Bash prefix by inspection. Only the reverse
+    // comparison builds a 127-token pattern (the prefix plus a wildcard).
+    let cmd = "x".repeat(126);
+    assert_deny_holds(
+        "Bash",
+        &cmd,
+        &format!("Bash({cmd})"),
+        &format!("Bash({cmd}:*)"),
+    );
+}
+
+#[test]
+fn lint_does_not_report_an_equivalent_ask_as_a_carve_out() {
+    let rs = RuleSet::load_str(r#"{"ask":["Demo(**)"],"deny":["Demo"]}"#).unwrap();
+    let warnings = rs.lint_warnings();
+    assert!(warnings.is_empty(), "{warnings:?}");
+}
 
 // A wider allow that is not a subset of the deny must not override it. This is the
 // `/etc/passwd` case: `Read(/**/passwd)` (allow) overlaps `Read(/etc/**)` (deny)
@@ -145,6 +305,73 @@ fn every_matching_deny_must_be_carved() {
         decide_payload(&rs, "Read", "/etc/passwd", None).tier,
         Tier::Allow
     );
+}
+
+#[test]
+fn the_best_candidate_in_spill_is_tried_before_exhausting_the_budget() {
+    // A file-order search would exceed 250,000 comparisons alone.
+    let policy = json!({
+        "allow": vec!["Read(/etc/*.conf)"; 500],
+        "ask": ["Read(/etc/secret.conf)"],
+        "deny": vec!["Read(/etc/secret*)"; 500]
+    });
+    let rs = RuleSet::load_str(&policy.to_string()).unwrap();
+    let decision = decide_payload(&rs, "Read", "/etc/secret.conf", None);
+    assert_eq!(decision.tier, Tier::Ask);
+    assert!(decision.reason.contains("matched Read(/etc/secret.conf)"));
+}
+
+#[test]
+fn each_deny_can_require_a_different_exception() {
+    // The ask is more specific and covers the second deny only. The first
+    // deny needs the lower-ranked allow, even with the ask in spill storage.
+    let policy = json!({
+        "allow": vec!["Read(/etc/secret.*)"; 9],
+        "ask": ["Read(/etc/sec*.conf)"],
+        "deny": ["Read(/etc/secret*)", "Read(/etc/*.conf)"]
+    });
+    let rs = RuleSet::load_str(&policy.to_string()).unwrap();
+    let decision = decide_payload(&rs, "Read", "/etc/secret.conf", None);
+    assert_eq!(decision.tier, Tier::Ask);
+    assert!(decision.reason.contains("matched Read(/etc/sec*.conf)"));
+}
+
+#[test]
+fn an_inconclusive_best_proof_still_allows_a_lower_ranked_exception() {
+    let payload = "x".repeat(127);
+    let policy = json!({
+        "ask": [format!("Demo({payload})")],
+        "allow": ["Demo(xx*)"],
+        "deny": ["Demo(x*)"]
+    });
+    let rs = RuleSet::load_str(&policy.to_string()).unwrap();
+    assert_eq!(decide_payload(&rs, "Demo", &payload, None).tier, Tier::Ask);
+}
+
+#[test]
+fn containment_charges_fast_rejections_and_proof_states_through_the_last_unit() {
+    // 494 short counterexamples, then a successful pair with one witness
+    // byte and four proof visits. Try the best match exactly once per deny.
+    let mut denies = vec!["Read(/etc/secret*)"; 500];
+    for expected in [Tier::Allow, Tier::Deny] {
+        let policy = json!({
+            "defaultMode": "ask",
+            "allow": vec!["Read(/etc/sec*.conf)"; 494],
+            "ask": ["Read(/etc/secret.*)"],
+            "deny": denies
+        });
+        let rs = RuleSet::load_str(&policy.to_string()).unwrap();
+        let decision = decide_payload(&rs, "Read", "/etc/secret.conf", None);
+        assert_eq!(decision.tier, expected, "{}", decision.reason);
+        if expected == Tier::Deny {
+            assert_eq!(
+                decision.reason,
+                "deny: /etc/secret.conf (blocked by a safety limit)"
+            );
+        }
+        // A bare deny would take just one more comparison to carve out.
+        denies.push("Read");
+    }
 }
 
 // A carve-out claims which paths the exception covers, so it must survive a
