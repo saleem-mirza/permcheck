@@ -114,7 +114,7 @@ class PluginHookTests(unittest.TestCase):
                 self.assertEqual(probes.read_text(), "-sm\n")
                 self.assertEqual(result.stderr, b"")
                 if suffix:
-                    args = f"permcheck-{suffix}\n--hook\n--rules\n{self.bundled}\n".encode()
+                    args = f"permcheck-{suffix}\n--hook\n--rules\n{self.bundled.as_posix()}\n".encode()
                     self.assertEqual((result.returncode, result.stdout), (2, args + EVENT))
                 else:
                     self.assertEqual((result.returncode, result.stdout), (0, b""))
