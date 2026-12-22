@@ -73,6 +73,23 @@ class PluginHookTests(unittest.TestCase):
         command = [shutil.which("bash") or "bash", "-c", "uname() { return 1; }; " + self.hook.command[-1]]
         self.check_decision(self.bundled, "ask", command=command)
 
+    @unittest.skipUnless(os.name == "nt", "the .cmd wrapper requires cmd.exe")
+    def test_cmd_wrapper_keeps_special_characters_in_paths(self):
+        # Delayed expansion would strip the "!", miss the binary and fail open.
+        for name in ("plain dir", "wow! dir!", "paren (x86) dir"):
+            with self.subTest(name=name):
+                root = self.root / name
+                for part in ("bin", "rules"):
+                    shutil.copytree(self.root / part, root / part)
+                script = root / "hooks" / "permcheck-hook.cmd"
+                script.parent.mkdir()
+                shutil.copy(HOOKS / script.name, script)
+                self.hook.env["CLAUDE_PLUGIN_ROOT"] = str(root)
+                result = self.invoke(command=[script])
+                self.assertEqual((result.returncode, result.stderr), (0, b""))
+                output = json.loads(result.stdout)["hookSpecificOutput"]
+                self.assertEqual(output["permissionDecision"], "ask")
+
     @unittest.skipIf(os.name == "nt", "direct shebang execution requires Unix")
     def test_standalone_root_and_non_executable_binary(self):
         self.hook.env.pop("CLAUDE_PLUGIN_ROOT")

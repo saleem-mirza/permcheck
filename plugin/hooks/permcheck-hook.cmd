@@ -1,8 +1,10 @@
 @echo off
-setlocal EnableDelayedExpansion
+setlocal DisableDelayedExpansion
 rem permcheck PreToolUse hook wrapper (native Windows cmd.exe).
 rem Mirrors permcheck-hook.sh. Fails OPEN (exit 0, no output) if the binary is
 rem missing, so a platform mismatch never blocks every tool call.
+rem Delayed expansion stays off: it strips "!" from paths, so a plugin folder with
+rem one in its name would lose its binary and fail open.
 
 set "ROOT=%CLAUDE_PLUGIN_ROOT%"
 if "%ROOT%"=="" set "ROOT=%~dp0.."
