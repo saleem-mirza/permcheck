@@ -90,6 +90,13 @@ class PluginHookTests(unittest.TestCase):
                 output = json.loads(result.stdout)["hookSpecificOutput"]
                 self.assertEqual(output["permissionDecision"], "ask")
 
+    @unittest.skipUnless(os.name == "nt", "checks the Windows C runtime linkage")
+    def test_windows_binary_links_the_c_runtime_statically(self):
+        # .cargo/config.toml sets this. RUSTFLAGS in the environment overrides it.
+        image = self.executable.read_bytes().lower()
+        for dll in (b"vcruntime140", b"api-ms-win-crt-"):
+            self.assertNotIn(dll, image)
+
     @unittest.skipIf(os.name == "nt", "direct shebang execution requires Unix")
     def test_standalone_root_and_non_executable_binary(self):
         self.hook.env.pop("CLAUDE_PLUGIN_ROOT")

@@ -192,8 +192,10 @@ fn resolve_path<'a>(path: &'a str, cwd: Option<&str>) -> PathResolution<'a> {
     }
     let mut primary = folded;
 
+    // Only a drive-qualified path needs anchoring. Any other path is already in
+    // `forms` as it stands, so skip the copies, as POSIX does.
     #[cfg(windows)]
-    {
+    if is_absolute(primary.as_ref()) && !primary.starts_with('/') {
         let drive_joined =
             cwd.and_then(|dir| crate::matcher::drive_relative_join(primary.as_ref(), dir));
         let rooted = normalize_root(primary.as_ref());

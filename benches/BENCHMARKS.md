@@ -359,7 +359,7 @@ against the ~2.3 ms fresh-process figure below.
 
 The production cost model is **one fresh, short-lived process per tool call**, so
 **startup cost dominates**: there is no steady state to amortize against. Three
-manifest choices in `Cargo.toml` follow directly:
+choices in `Cargo.toml` and one in `.cargo/config.toml` follow directly:
 
 - **No `regex`, no `clap`.** Every matcher (§6.5) and the argument parser (§2)
   are hand-written. Hand-written globs cost microseconds cold, while compiling a
@@ -370,6 +370,11 @@ manifest choices in `Cargo.toml` follow directly:
   the lever for a cold-start binary, and a smaller image pages in faster. The
   release binary is ~459 KiB. The live-state change above left that size
   unchanged; the growth against the earlier 443 KiB figure predates it.
+- **Static C runtime on Windows.** `.cargo/config.toml` sets `+crt-static` for
+  MSVC targets, matching the static musl Linux builds. Not loading
+  `VCRUNTIME140.dll` and the UCRT cut the median direct hook call from about
+  6.0 ms to 5.6 ms in two 300-call runs on Windows 11 x64. The executable grew
+  from 376 KiB to 471 KiB. A `RUSTFLAGS` environment variable overrides this setting.
 - **`panic = "unwind"`** is retained (not `abort`) because hook mode relies on
   `catch_unwind` to convert any unexpected panic into `deny` (§9.1).
 

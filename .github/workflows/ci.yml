@@ -38,6 +38,13 @@ jobs:
       - name: Check the packaged hook in Git Bash
         shell: bash
         run: python -B scripts/test_plugin_hook.py
+      - name: Check Criterion workloads without timing them
+        run: cargo test --locked --bench evaluate
+      - name: Check generated policies through the CLI, hook and staged plugin
+        shell: bash
+        run: |
+          python -B scripts/permcheck_harness.py all --suite complexity --bin target/release/permcheck \
+            --cross-check --wrapper -n 1 --warmup 0
 
   # Linux x64 and Windows use the builds in the policies and windows jobs.
   plugin:

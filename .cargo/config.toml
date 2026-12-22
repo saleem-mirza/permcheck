@@ -1,0 +1,5 @@
+# Link the C runtime into Windows builds, as the musl Linux builds already do.
+# Each tool call starts a new process, so loading VCRUNTIME140.dll and the
+# UCRT costs time on every call. The binary also needs no VC++ redistributable.
+[target.'cfg(all(windows, target_env = "msvc"))']
+rustflags = ["-C", "target-feature=+crt-static"]
