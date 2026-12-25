@@ -134,9 +134,9 @@ pub struct RuleSet {
     /// `defaultMode` field: `"ask"` → [`Tier::Ask`], otherwise (`"deny"`,
     /// missing, or any other value) → [`Tier::Deny`], fail-closed.
     pub default_tier: Tier,
-    /// The `defaultMode` value as written, when it is neither `"ask"` nor
-    /// `"deny"`. Held only so [`RuleSet::lint_warnings`] can name it (§11.2);
-    /// the tier above is already resolved fail-closed.
+    /// The `defaultMode` value as written, when it is neither `"ask"`, `"deny"`,
+    /// nor a Claude Code session mode. Held only so [`RuleSet::lint_warnings`]
+    /// can name it (§11.2); the tier above is already resolved fail-closed.
     unknown_default_mode: Option<String>,
 }
 
@@ -217,7 +217,7 @@ impl RuleSet {
         // Policy-wide warnings first, so the list reads top-down.
         if let Some(value) = &self.unknown_default_mode {
             out.push(format!(
-                "`defaultMode` is `{value}`, which is neither `ask` nor `deny`, so unmatched calls fall back to `deny`. Claude Code's `permissions.defaultMode` accepts session modes such as `dontAsk` under the same key name; this file is a permcheck policy, not `settings.json`.",
+                "`defaultMode` is `{value}`, which is not a recognized value, so unmatched calls fall back to `deny`. Set it to `ask` or `deny`.",
             ));
         }
 
@@ -387,13 +387,18 @@ impl RuleSet {
             Some("ask") => Tier::Ask,
             _ => Tier::Deny,
         };
-        // A present-but-unrecognized value is fail-closed above and linted below
-        // (§11.2). Non-string JSON is rendered so the warning quotes what was
-        // written rather than an empty string.
+        // Claude Code's session modes share this key, and a rules file may double as
+        // a settings file (§3.1), so they pass silently. Any other value is linted
+        // (§11.2). All of them are fail-closed above. Non-string JSON is rendered so
+        // the warning quotes what was written rather than an empty string.
         let unknown_default_mode = match configured {
             None => None,
-            Some(Value::String(s)) if s == "ask" || s == "deny" => None,
-            Some(Value::String(s)) => Some(s.clone()),
+            Some(Value::String(s)) => match s.as_str() {
+                "ask" | "deny" => None,
+                "default" | "manual" | "acceptEdits" | "plan" | "auto" | "dontAsk"
+                | "bypassPermissions" => None,
+                _ => Some(s.clone()),
+            },
             Some(other) => Some(other.to_string()),
         };
 
@@ -579,15 +584,34 @@ mod lint_tests {
     }
 
     #[test]
-    fn session_mode_as_default_mode_warns() {
-        // `dontAsk` is a Claude Code session mode, not a permcheck fall-back
-        // tier. It resolves to deny (fail-closed) and the lint names it (§6.4).
-        let rs =
-            RuleSet::load_str(r#"{"permissions":{"defaultMode":"dontAsk","allow":[]}}"#).unwrap();
+    fn session_modes_as_default_mode_deny_without_warning() {
+        // A rules file may double as a Claude Code settings file (§3.1), so its
+        // session modes are accepted silently. They still resolve to deny (§6.4).
+        for mode in [
+            "default",
+            "manual",
+            "acceptEdits",
+            "plan",
+            "auto",
+            "dontAsk",
+            "bypassPermissions",
+        ] {
+            let rs = RuleSet::load_str(&format!(
+                r#"{{"permissions":{{"defaultMode":"{mode}","allow":[]}}}}"#
+            ))
+            .unwrap();
+            assert_eq!(rs.default_tier, Tier::Deny, "mode: {mode}");
+            assert!(rs.lint_warnings().is_empty(), "warned on {mode}");
+        }
+    }
+
+    #[test]
+    fn misspelled_default_mode_warns() {
+        let rs = RuleSet::load_str(r#"{"permissions":{"defaultMode":"aks","allow":[]}}"#).unwrap();
         assert_eq!(rs.default_tier, Tier::Deny);
         let w = rs.lint_warnings();
         assert_eq!(w.len(), 1);
-        assert!(w[0].contains("dontAsk"));
+        assert!(w[0].contains("`aks`"));
         assert!(w[0].contains("fall back to `deny`"));
     }
 
